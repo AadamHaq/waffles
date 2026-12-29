@@ -78,6 +78,11 @@ export function parseMsgKey(id: string): { fromMe: boolean; chat: string; stanza
 }
 // @c.us is WhatsApp Web's spelling of @s.whatsapp.net; a device suffix (:12) is dropped.
 export const normJid = (jid: string) => jid.replace(/:\d+(?=@)/, '').replace(/@c\.us$/, '@s.whatsapp.net')
+// A message that was deleted, by its key.
+export const goneOf = (key: string, phoneOf: (jid: string) => string) => {
+  const k = parseMsgKey(key), chat = k ? normJid(k.chat) : '', phone = phoneOf(chat)
+  return k ? [{ id: `wa:${k.stanza}`, mine: k.fromMe, chat: `wa:${chat}`, ...(phone ? { number: `+${phone}` } : {}) }] : []
+}
 const phoneOfJid = (jid: string) => (/^\d+@s\.whatsapp\.net$/.test(jid) ? jid.split('@')[0] : '')
 const isDm = (jid: string) => /@(s\.whatsapp\.net|lid)$/.test(jid)
 const isGroup = (jid: string) => /@g\.us$/.test(jid)
@@ -464,6 +469,7 @@ export class WhatsAppWindowsBridge implements Bridge {
       const needsImport = !!this.state.pending || typeof this.state.cursor !== 'number'
       if (stamp === this.lastStamp && !force && !this.retry && !needsImport && !this.waiting.size && !this.held) return 0
       this.retry = false
+      if (Date.now() - this.whoseAt > (this.state.account ? 10 * 60_000 : 30_000)) this.whose()
       const changedChats = new Set<string>()
       if (needsImport) n = await this.importHistory(changedChats)
       else n = await this.readNew(changedChats)
@@ -588,17 +594,17 @@ export class WhatsAppWindowsBridge implements Bridge {
     let top = cursor
     let topTs = this.state.cursorTs || 0
     const fresh: Slim[] = []
-    const removed: string[] = []
+    const removed: NonNullable<BridgeBatch['removed']> = []
     const waited = new Map(this.waiting)
     for (const [k, r] of after) {
       if (this.due()) await this.rest()
       top = Math.max(top, r.seq)
       if (!r.live) this.waiting.delete(k)
-      if (!r.live) { const k = parseMsgKey(this.keyOf(r)); if (k) removed.push(`wa:${k.stanza}`); continue }
+      if (!r.live) { removed.push(...goneOf(this.keyOf(r), (jid) => this.phoneOf(jid))); continue }
       let v: Slim | null = null
       try { v = this.slim(this.decode(r)); this.waiting.delete(k) } catch { this.wait(k, r) }
       if (!v) continue
-      if (v.type === 'revoked') { const k = parseMsgKey(v.id); if (k) removed.push(`wa:${k.stanza}`); continue }
+      if (v.type === 'revoked') { removed.push(...goneOf(v.id, (jid) => this.phoneOf(jid))); continue }
       fresh.push(v)
     }
     fresh.sort((a, b) => a.t - b.t)
@@ -643,7 +649,20 @@ export class WhatsAppWindowsBridge implements Bridge {
   // which restarts their WhatsApp, so it never happens by itself.
   start() {
     this.stopped = false
-    if (this.state.enabled && this.key) this.run()
+    if (!this.state.enabled || !this.key) return
+    this.whose()
+    this.run()
+  }
+  // Whose WhatsApp it is: what comes in counts as sent to this number (../invites.ts). WhatsApp may write it down only after
+  // it was connected, and be signed in on another one later. So it is looked up again: at a start, when Connect is pressed,
+  // and now and then.
+  private whoseAt = 0
+  private whose() {
+    this.whoseAt = Date.now()
+    const account = this.readAccount()
+    if (!account || account === this.state.account) return
+    this.saveState({ account })
+    this.setStatus({ account })
   }
   private run() {
     if (this.timer) return
@@ -669,7 +688,7 @@ export class WhatsAppWindowsBridge implements Bridge {
   // was linked again on this computer, the old one no longer fits).
   async link(opts?: { capture?: string }) {
     const linked = this.st.status === 'linked'
-    if (linked && !opts?.capture) { this.run(); return { status: 'linked', account: this.st.account ?? null } }
+    if (linked && !opts?.capture) { this.whose(); this.run(); return { status: 'linked', account: this.st.account ?? null } }
     try {
       await this.alone(() => this.open())
       let capture: unknown

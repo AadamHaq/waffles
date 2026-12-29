@@ -2,7 +2,7 @@
 // Windows (test/fake-wa-windows.ts). Who wrote, when, in which chat, unread
 // and archive; never words (the real app keeps them encrypted).
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createBridges, whatsappMode, type BridgeBatch } from '../src/bridges'
@@ -106,6 +106,44 @@ describe('reading WhatsApp for Windows', () => {
     } finally { rmSync(home, { recursive: true, force: true }) }
   })
 
+  test('whose WhatsApp it is, is looked up again: written down only later, or signed in on another number since', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'waffles-waw-whose-')), wa = fakeWhatsAppWindows(join(root, 'wa')), kept = join(root, 'wa', 'Local Storage'), said: unknown[] = []
+    const open = () => { const b = new WhatsAppWindowsBridge({ home: join(root, 'home'), dataDir: wa.dir, pollMs: 30, takeKey }); b.onStatus((s) => { said.push(s.account) }); return b }
+    try {
+      renameSync(kept, `${kept} later`)
+      let b = open()
+      expect(await b.link()).toMatchObject({ status: 'linked', account: null })
+      await b.stop()
+      renameSync(`${kept} later`, kept)
+      said.length = 0
+      b = open(); b.start()
+      expect(b.current().account).toBe(`+${ME}`)
+      expect(said[0]).toBe(`+${ME}`) // whoever goes by it hears of it
+      await b.stop()
+      // Another number, found at a start,
+      wa.number('447700900071')
+      said.length = 0
+      b = open(); b.start()
+      expect([b.current().account, said[0]]).toEqual(['+447700900071', '+447700900071'])
+      // when Connect is pressed,
+      wa.number('447700900072')
+      expect(await b.link()).toMatchObject({ status: 'linked', account: '+447700900072' })
+      // and after a while of running. What can't be read for a moment changes nothing.
+      wa.number('447700900073')
+      await b.poll(true)
+      expect(b.current().account).toBe('+447700900072') // (not at every look)
+      ;(b as any).whoseAt = Date.now() - 11 * 60_000
+      await b.poll(true)
+      expect(b.current().account).toBe('+447700900073')
+      renameSync(kept, `${kept} away`)
+      ;(b as any).whoseAt = 0
+      await b.poll(true)
+      expect(b.current().account).toBe('+447700900073')
+      await b.stop()
+      expect(open().current().account).toBe('+447700900073')
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+
   describe('the bridge by itself', () => {
     let root: string
     let wa: ReturnType<typeof fakeWhatsAppWindows>
@@ -170,11 +208,17 @@ describe('reading WhatsApp for Windows', () => {
       // Deleted for everyone: WhatsApp rewrites it as `revoked`.
       const r = batches.length
       wa.put('message', msg({ chat: MUM, stanza: 'MUM3', t: wa.now - 2 * 86400 }).id, { ...msg({ chat: MUM, stanza: 'MUM3', t: wa.now - 2 * 86400 }), type: 'revoked' })
-      await until(() => batches.slice(r).some((b) => b.removed?.includes('wa:MUM3')), 'the deletion')
+      await until(() => batches.slice(r).some((b) => b.removed?.some((x) => Bun.deepEquals(x, { id: 'wa:MUM3', mine: false, chat: 'wa:447700900111@s.whatsapp.net', number: '+447700900111' }))), 'the deletion')
       // Deleted "for me": the record itself goes.
       const d = batches.length
       wa.put('message', msg({ chat: MUM, stanza: 'MUM2', fromMe: true, t: wa.now - 3 * 86400 + 60 }).id, null, { deleted: true })
-      await until(() => batches.slice(d).some((b) => b.removed?.includes('wa:MUM2')), 'the record deleted')
+      await until(() => batches.slice(d).some((b) => b.removed?.some((x) => Bun.deepEquals(x, { id: 'wa:MUM2', mine: true, chat: 'wa:447700900111@s.whatsapp.net', number: '+447700900111' }))), 'the record deleted')
+      // In a chat WhatsApp has under an id of its own: with the number of who that is, so it is found under either.
+      const w = batches.length, sams = msg({ chat: SAM_LID, stanza: 'SAM2', t: wa.now + 6 })
+      wa.put('message', sams.id, sams)
+      await until(() => batches.slice(w).some((b) => b.messages.some((m) => m.id === 'wa:SAM2')), 'one from Sam')
+      wa.put('message', sams.id, { ...sams, type: 'revoked' })
+      await until(() => batches.slice(w).some((b) => b.removed?.some((x) => Bun.deepEquals(x, { id: 'wa:SAM2', mine: false, chat: `wa:${SAM_LID}`, number: `+${SAM_PHONE}` }))), 'the deletion of it')
     })
 
     test('read on the phone, read here: a changed unread count comes across by itself', async () => {

@@ -28,7 +28,7 @@ import { parseExport, type ArchiveMessage } from '../lib/wa-archive'
 import { writePrivate } from '../paths'
 import type { ChatInfo } from './choice'
 import type { Bridge, BridgeBatch, BridgedChatState, BridgedMessage, BridgedPerson, BridgeStatus } from './types'
-import { normJid, parseMsgKey } from './whatsapp-windows'
+import { goneOf, normJid, parseMsgKey } from './whatsapp-windows'
 
 export const WA_WEB_NOTE = 'WhatsApp Web in Firefox, with message text: decrypted locally with a key captured once from your own session. Read-only.'
 export const NEEDS_KEY = 'wa_web_needs_key'
@@ -327,9 +327,9 @@ export class WhatsAppWebBridge implements Bridge {
     if (!fresh.length) { if (top !== cursor) this.saveState({ cursor: top }); return 0 }
     fresh.sort((a, b) => (a.t || 0) - (b.t || 0))
     const messages: BridgedMessage[] = []
-    const removed: string[] = []
+    const removed: NonNullable<BridgeBatch['removed']> = []
     for (const v of fresh) {
-      if (v.type === 'revoked') { const k = parseMsgKey(String(v.id)); if (k) removed.push(`wa:${k.stanza}`); continue }
+      if (v.type === 'revoked') { removed.push(...goneOf(String(v.id), (jid) => this.phoneOf(jid))); continue }
       const m = this.toBridged(v, (v.t || 0) < (this.state.cursorTs || 0) - 600)
       if (m) { messages.push(m); if (!m.chat.id.endsWith('/unknown')) changed.add(m.chat.id.slice(3)) }
       topTs = Math.max(topTs, v.t || 0)

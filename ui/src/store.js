@@ -42,6 +42,8 @@ export function normalize(snap) {
     messages,
     assists: toMap(s.assists),
     insights: s.insights || {},
+    requests: s.requests || { items: [], sent: [] }, // who is waiting for a yes (requests.js)
+    links: { ...(s.links || {}) }, // a chat in another app → the contact it is with
     bridges,
     harnesses: { ...HARNESSES, ...(s.harnesses || {}) },
     typing: {},
@@ -125,7 +127,12 @@ export function reduce(state, ev) {
       state.seq = ev.seq || state.seq
       return state
     }
-    case '_unused':
+    case 'requests':
+      state.requests = { items: ev.items || [], sent: ev.sent || [] }
+      state.seq = ev.seq || state.seq
+      return state
+    case 'linked':
+      state.links = { ...state.links, [ev.chatId]: ev.user } // (null: nobody's any more)
       state.seq = ev.seq || state.seq
       return state
     case 'message':

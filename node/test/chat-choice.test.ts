@@ -212,6 +212,9 @@ describe('connecting WhatsApp, through the node', () => {
     await expect(rpc('read', { chat: wa_(BOOKS) })).rejects.toThrow()
     const inbox = await rpc('inbox', { limit: 50 })
     expect(inbox.chats.some((c: any) => ['Book club', 'Sam'].includes(c.title))).toBe(false)
+    // Nor is anything of Sam left in what a window that was away is caught up with.
+    const caughtUp = JSON.stringify(node.store.events(0))
+    expect([caughtUp.includes(MATT), caughtUp.includes(SAM), caughtUp.includes(BOOKS)]).toEqual([true, false, false])
     // Jane was only in Book club and the old flat: still here through the flat. Nobody is lost who is elsewhere.
     expect((await rpc('state')).users[wa_(TOM)]).toBeDefined()
     expect((await chats()).chats.find((g: any) => g.title === 'Book club')).toMatchObject({ connected: false })

@@ -145,6 +145,50 @@ describe('waffles, the command line', () => {
     expect(await waffles('contacts', 'whatsapp', 'zzz')).toContain('Nobody in your WhatsApp chats matches "zzz"')
   })
 
+  test('inviting and answering: what reaches someone at once, and what lasts, is said first and done with --confirm', async () => {
+    expect(await waffles('invite')).toContain('How do you know them?')
+    expect(await waffles('invite', 'team')).toMatch(/Send this link to one person, in a private chat\. It only works for them:\s+http\S+\/i\/invite\d+/)
+    const asked = await waffles('invite', 'team', 'new@example.com')
+    expect(asked).toContain("This asks new@example.com to connect with you. You'll be on each other's list as Team.")
+    expect(asked).toContain('waffles invite team new@example.com --confirm')
+    expect(await waffles('invite', 'group', 'Climbing', 'crew')).toContain('waffles invite group Climbing crew --confirm')
+    expect(await waffles('requests')).not.toMatch(/new@example\.com|Climbing crew/) // nothing made yet
+    expect(await waffles('invite', 'team', 'new@example.com', '--confirm')).toContain('Asked new@example.com.')
+    expect(await waffles('invite', 'group', 'Climbing', 'crew', '--confirm')).toContain('Everyone who opens it joins you, up to 100 people')
+    expect(await waffles('requests')).toContain("Invites you've sent: Climbing crew, new@example.com, a link")
+
+    fake.ask('u_cli', { id: 'askmarta1', kind: 'invited', user: { id: 'u_marta', name: 'Marta', email: 'marta@example.com', avatar: null } })
+    const listed = await waffles('requests')
+    expect(listed).toContain('Marta wants to connect\n   marta@example.com\n   As Team.')
+    expect(listed).toContain('waffles requests yes askmarta1 --confirm, or no askmarta1 --confirm')
+    for (const say of ['yes', 'no']) expect(await waffles('requests', say, 'askmarta1')).toContain(`Run the same command again with --confirm to say ${say}.`)
+    // By its place in the list it could be someone else by now, and one that is gone is nobody.
+    for (const which of [[], ['1'], ['1', '--confirm'], ['--confirm'], ['ask.marta', '--confirm']]) expect(await waffles('requests', 'yes', ...which)).toMatch(/Which one\?|isn't waiting any more/)
+    expect(fake.answers).toEqual([])
+    expect(await waffles('requests', 'no', 'askmarta1', '--confirm')).toContain("Declined. Marta isn't told, and won't be able to ask again.")
+    expect(fake.answers).toEqual([{ userId: 'u_cli', id: 'askmarta1', yes: false }])
+    // A contact says that the number of a chat here is theirs. By the chat, this says what the question about it is, and how to answer that.
+    fake.identities.set('u_olaf', [{ channel: 'whatsapp', handle: '447700900999', display: '+44 7700 900999', assurance: 'device', verifiedBy: 'u_olaf', verifiedAt: 1, how: 'their app says so' }])
+    fake.addContact('u_cli', { id: 'u_olaf', name: 'Olaf Berg' }, 'team')
+    const friend = 'wa:447700900999@s.whatsapp.net', ask = 'Is Old friend on WhatsApp the same person as Olaf Berg?\nu_olaf@example.com is a contact of yours, and '
+    await until(async () => (await waffles('requests')).includes('the same person as Olaf Berg?'), 'the question about them')
+    for (const more of [[], ['--confirm']]) expect(await waffles('requests', 'no', friend, ...more)).toMatch(new RegExp(`^${ask.replace(/[?.]/g, '\\$&')}says \\+447700900999 is theirs[^]*\nRun waffles requests no same:\\w+:u_olaf:${friend} --confirm to say no\\.\n$`))
+    const id = /same:\w+:u_olaf:\S+/.exec(await waffles('requests', 'no', friend))![0]
+    expect(await waffles('requests', 'no', id, '--confirm')).toBe('Done.\n')
+    expect(await waffles('requests')).not.toContain('Olaf Berg')
+    expect(await waffles('requests', 'yes', friend)).toStartWith(`${ask}you said this chat isn't with them.`) // and how to take it back
+    // Then somebody else says so too: what waits comes first, and the rest about that chat is there as well.
+    fake.identities.set('u_ola', [{ channel: 'whatsapp', handle: '447700900999', display: '+44 7700 900999', assurance: 'device', verifiedBy: 'u_ola', verifiedAt: 1, how: 'their app says so' }])
+    fake.addContact('u_cli', { id: 'u_ola', name: 'Ola Berg' }, 'team')
+    await until(async () => (await waffles('requests')).includes('the same person as Ola Berg?'), 'the question about Ola')
+    const both = await waffles('requests', 'yes', friend)
+    expect(both).toStartWith('Is Old friend on WhatsApp the same person as Ola Berg?')
+    expect(both.split('\nAlso about this chat:\n')[1]).toStartWith(`${ask.replace('\n', '\n   ')}you said this chat isn't with them.\n   `)
+    // So is what everyone they know would see.
+    expect(await waffles('account', 'name', 'Ali', 'Marsh')).toContain('Everyone connected with you will see "Ali Marsh". Run it again with --confirm to go ahead.')
+    expect(await waffles('account', 'name', '--confirm')).toContain('Usage: waffles account name')
+  }, 30_000)
+
   test('new messages show within a couple of seconds at the normal pace; a frozen node (the Mac asleep) catches up on waking', async () => {
     // The daemon polls once a second (nothing here speeds it up).
     const t = Date.now()

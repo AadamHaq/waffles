@@ -10,14 +10,72 @@ decisions are in the design notes (not published).
 - **Contacts only.** The server relays envelopes only to your own devices and
   your contacts' devices; anything else is refused (`not_allowed`). Files
   (encrypted blobs) can be downloaded only by the sender and their contacts.
-- **How someone becomes a contact:**
-  - an invite link (`waffles invite`, `waffles_invite`, or your account page) that they
-    open while signed in;
-  - a group link (`/g/<code>`): joining makes you a contact of everyone already
-    in the group;
-  - people on the same Google Workspace domain are suggested to each other.
-  
+- **How someone becomes a contact.** Nobody gets in on having a link alone:
+  - **An invite to the email they sign in with.** They're asked in their app, on
+    the website or by their AI, and say yes or no. A no isn't told, and the
+    same person's next invites don't reach them. You are never told whether an
+    address is on Waffles.
+  - **A personal link.** It only works for the person whose private chat you
+    sent it in ([below](#whose-link-is-it)).
+  - **A link for a group chat.** Whoever opens it is your contact, as `group`:
+    up to 100 people, 30 days.
+  - **A Waffles group's link** (`/g/<code>`): joining makes you a contact of
+    everyone already in the group.
+  - People on the same Google Workspace domain are suggested to each other;
+    adding one asks them.
+
   There is no public directory and no way to message a stranger.
+
+### Whose link is it
+
+The message itself shows it. In WhatsApp and iMessage every message has a
+random id that only the people in that chat have, and a forwarded copy gets
+another one. So when someone opens your personal link, their node looks for the
+message that brought it to them, and yours compares it with the ones you sent.
+A WhatsApp broadcast is one message to many people, so on WhatsApp the number it
+came to has to be the one you sent it to as well.
+[`node/src/invites.ts`](../node/src/invites.ts) decides:
+
+| What your node finds | What happens |
+|---|---|
+| They have the very message you sent, in WhatsApp or iMessage. Or they sign in with the address that iMessage or Teams has for that chat | Connected at once. Nobody is asked anything, unless that chat counts as somebody else's by now (see below). |
+| Someone has joined with it already, as who that chat is with. Whoever has a message can show it to others, so a chat vouches for one account | You're asked: "Did you invite Bob too?" |
+| You sent it to several people at once, as a WhatsApp broadcast, so they all have that message | You're asked whether it's the one whose number it came to: "Is this Sam?" |
+| It came to them in another message, or on another number: somebody passed it on, or you sent it to them too, in a chat your node can't see | You're asked: "Did you invite Bob?", and told that it seems to have reached them another way. |
+| It can't tell: they aren't on their computer yet, their node can't read that app or doesn't know which number it's on, or you sent it as a text message, or in Slack, Discord, Teams, Telegram or an email. The ids there can be worked out, come along with a forward, aren't the same for the two of you, or are whatever the sender likes | You're asked: "Is this Sam?" if Sam's is the one chat it went out in that goes by their name ("Sam" or "Sam (gym)" does for Sam Lee, "Sam Cole" doesn't). Otherwise "Did you invite Bob?": it may have gone out in chats your node can't see. |
+
+Your node never turns anyone away: a no is yours to say. Our server ends a link
+once it has let in as many people as it was made for, or once 20 have opened it
+who it may not be for. And someone who isn't on their computer yet is let in by
+itself later, once their node has read the chat.
+
+The ids cross our server sealed: hashed with the invite's code and that number,
+at most five for each person, and none can be swapped for another. The server
+can't tell which message or chat it was, and nobody can try ids until one fits.
+A phone number alone is never enough: people type those in themselves.
+
+With its yes, your node says which of those messages was yours, sealed the same
+way with your number. That is how each side knows which chat is with the other:
+it's what the overlay and your AI go by there. If you said yes to a question that
+named no chat (on the website none does), your app asks once whether the one it
+went out in is theirs. Theirs asks too, when they have you there under a name
+unlike yours. A computer that was off hears who joined when it's on again, up to
+two weeks later. If the two of you were connected already, and no less close than
+the invite would make you, nothing changes, but your app knows from it whose chat
+that is, or asks you.
+
+That can be wrong: someone may use Waffles on a computer with another person's
+WhatsApp. **Not them?** under the chat puts it right, and so does telling your
+AI. They stay a contact, and on that computer the chat is whoever's it was before
+that, or nobody's. You can take that back in the same place right away, or later by
+telling your AI.
+
+Once a chat counts as somebody's, only you change that. Its messages, or signing in
+with its number, aren't enough for anyone else then: you're asked about them, and
+told what a yes would change. You're asked too when someone has another chat with
+you in that app already, and about whoever has the messages of a chat that once
+counted as the wrong person's. And someone you said wasn't who you had invited is
+asked about every time, whatever their app has, until you say that it's them.
 
 ## Tiers
 
@@ -28,7 +86,7 @@ it's per direction (Ana can have Ben as `close` while Ben has Ana as `team`).
 | Tier | Who | Set automatically when |
 |---|---|---|
 | `close` | Co-founder, partner, best friend | Never. Only you set it. |
-| `team` | People you work or build with | Either of you accepted a direct invite, or you added a Workspace teammate |
+| `team` | People you work or build with | A Workspace teammate said yes. (An invite is at the level you chose for it.) |
 | `group` | People you met through a shared group | You joined the same Waffles group |
 | `acquaintance` | People you barely know | You joined a group of more than 50 people |
 
@@ -51,8 +109,8 @@ strings) and `notes` (up to 10,000 characters). Authenticate with your
 browser session or a node's device token (`Authorization: Bearer
 <deviceToken>`, from `~/.waffles/config.json`). `GET /api/contacts` returns
 `relationship: {tier, relation, tags, notes}` for each contact. Your node
-hears about a change straight away, so the limits change at once. A tier
-picker in the UI is not built yet.
+hears about a change straight away, so the limits change at once. In the app,
+tap their name in your chat with them.
 
 Tiers, relation, tags and notes are stored on the server, not end-to-end
 encrypted.
@@ -84,6 +142,15 @@ propose it to you instead:
 and the whole TAKE column. The agent runs in Claude or ChatGPT, not in
 Waffles, so these go into the MCP instructions, and agents see each chat's
 tier in `waffles_inbox` and each person's in `waffles_contacts`.
+
+**Letting people in, from an agent.** `waffles_requests` lists who is waiting and
+passes on your answer. The node refuses a yes or a no without `confirm: true`,
+which the agent may only set once you've said so. It asks for the same before
+an invite that reaches people without you passing it on (by email, or a link
+for a group chat), and before it changes anything in your account
+(`waffles_account`): your name, your computers, your groups and their links.
+Anyone at `close`, and a group link for more than 100 people or 30 days, is yours
+to say, in the window.
 
 Refusal codes: `tier_unprompted`, `tier_files`, `tier_too_long`, `tier_rate`.
 
@@ -161,11 +228,14 @@ already know them better.
 - An agent-stream message in a group goes to every member's agent, under the
   group's tier (its least trusted member).
 - `POST /api/groups/:id/leave` leaves; contacts made through the group stay.
-- The link doesn't expire. Joining after sign-in only happens from Waffles's
-  own pages, so another site can't push someone into a group.
+- The link doesn't expire. Whoever made the group can replace it with a new one,
+  and the old one stops working. Joining after sign-in only happens from
+  Waffles's own pages, so another site can't push someone into a group.
+- Making a group and replacing its link are on the website, under “Your account”
+  in the app, and in `waffles_account` for your AI. Leaving one is in the app and
+  for your AI.
 
-Not built yet: member list and leave button in the UI, resetting the link,
-owner and admin roles, removing someone.
+Not built yet: a member list, owner and admin roles, removing someone.
 
 ## Planned: your own policy file
 

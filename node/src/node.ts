@@ -21,7 +21,7 @@ import { randomUUID } from 'node:crypto'
 import { BRIDGES, HARNESSES } from '../../shared/shapes.js'
 import { redactBatch } from './redact'
 import { nodeChats, ChoiceError } from './chat-choice'
-import { createBridges, NETWORKS, notSetUp, type BridgeBatch, type BridgedMessage, type BridgedPerson, type BridgeOptions, type BridgeStatus } from './bridges'
+import { createBridges, NETWORKS, notSetUp, SENDER_IDS, type BridgeBatch, type BridgedMessage, type BridgedPerson, type BridgeOptions, type BridgeStatus } from './bridges'
 import { createConnection, type Frame } from './conn'
 import { loadKeys, open as openEnv, openFile, publicKeys, seal, sealFile, signEvent, verifyEvent, type Envelope } from './crypto'
 import { basename, dirname, join as joinPath, resolve, sep } from 'node:path'
@@ -33,7 +33,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { beginLogin, openInBrowser, type PendingLogin } from './login'
 import { THIS, loadConfig, saveConfig, type Config, type User } from './paths'
-import { serverApi, type ServerDevice } from './server-api'
+import { ServerError, serverApi, type ServerDevice } from './server-api'
 import { openStore, type Device, type Json, type Place } from './store'
 import { policyGate } from './policy-gate'
 import { apiInfo } from './paths'
@@ -52,14 +52,17 @@ import { TIERS, TIER_PEOPLE, isTier, tierRules, type Tier } from './policy'
 // The rules for the tiers in an answer, beside each `tier` (instead of a preamble in the MCP instructions).
 const withTierRules = (tiers: unknown[]) => { const r = tierRules(tiers); return r ? { tierRules: r } : {} }
 import { CHANNELS_NOTE, compactIdentity, reachSteps } from './reach'
-import { inviteTierRefusal, inviteTierTooHigh, needsPerson, personOnly, sameProposal } from './panel'
+import { askFirst, inviteNeeds, needsPerson, personOnly, sameProposal } from './panel'
+import { chatLinks } from './links'
+import { AskError, requests } from './requests'
+import { ACCOUNT_EFFECTS, PAGES, isPage, readAccount } from './account'
 import { applyChatState, clearsHere, unreadTotals } from './unread'
 
 // Who is calling (see call()).
 export type CallFrom = { person: boolean; panel?: boolean }
 
 // The one version number: every build reads it from here. Raise it in each release of the desktop apps.
-export const VERSION = '0.2.6'
+export const VERSION = '0.3.0'
 
 // An RPC failure with a code the UI and MCP can show as-is.
 export class RpcError extends Error {
@@ -220,7 +223,7 @@ export async function startNode(opts: NodeOpts) {
     timers.add(t)
   }
   // Which chats come in, per source (bridges/choice.ts): set up before any bridge reads.
-  const choice = nodeChats({ bridges, store, emit: (ev, durable) => emit(ev, durable !== false), log, prefix: NETWORK_PREFIX })
+  const choice = nodeChats({ bridges, store, emit: (ev, durable) => emit(ev, durable !== false), log, prefix: NETWORK_PREFIX, forgotten: (chats) => asks.forget(chats) })
 
   // ── Events ────────────────────────────────────────────────────────────
   // Durable UI events get a seq (for `sync`); transient ones (typing) don't.
@@ -286,6 +289,7 @@ export async function startNode(opts: NodeOpts) {
       if (Array.isArray((c as Json).identities)) store.set(`ids:${c.user.id}`, JSON.stringify((c as Json).identities))
     }
     contactsAt = Date.now()
+    asks.contactsChanged()
     return list
   }
   // For the tools: the contacts we have now, refreshed in the background when
@@ -298,26 +302,29 @@ export async function startNode(opts: NodeOpts) {
     if (Date.now() - contactsAt > 60_000) { contactsAt = Date.now(); refreshContacts().catch(() => {}) }
   }
   const identitiesOf = (userId: string): Json[] => { try { return JSON.parse(store.get(`ids:${userId}`) || '[]') } catch { return [] } }
-  // The WhatsApp chat that is this Waffles contact, once their number is verified (flywheel).
+  // The chat in another app that is with this Waffles contact, and the other way: which contact a chat is with (./links.ts).
+  const links = chatLinks(store)
   const whatsappLink = (id: string) => {
-    const wa = store.get(`wa_person:${id}`)
-    if (!wa) return {}
-    const chat = store.get(`wa_chat:${id}`) || `wa:${wa}`
-    return { whatsapp: { chat, ...(store.chat(chat) ? { title: store.chat(chat)!.title } : {}) } }
+    const chat = links.chatOf(id, 'whatsapp')
+    return chat ? { whatsapp: { chat, ...(store.chat(chat) ? { title: store.chat(chat)!.title } : {}) } } : {}
   }
-  // The other way: WhatsApp chat or person id → the Waffles contact it was linked to.
-  const contactByWhatsapp = (): Map<string, Json> => {
-    const m = new Map<string, Json>()
-    for (const u of store.users()) {
-      if (u.bridge) continue
-      const wa = store.get(`wa_person:${u.id}`), chat = store.get(`wa_chat:${u.id}`)
-      if (!wa && !chat) continue
-      const c = { id: u.id, name: u.name, tier: policy.tierOf(u.id), chat: dmId(me() || '', u.id) }
-      if (wa) m.set(`wa:${wa}`, c)
-      if (chat) m.set(chat, c)
-    }
-    return m
+  const contactIn = (chatId: string): Json | undefined => {
+    const id = links.all().get(chatId)
+    const u = id ? store.user(id) : undefined
+    return u ? { id: u.id, name: u.name, tier: policy.tierOf(u.id), chat: dmId(me() || '', u.id) } : undefined
   }
+  // Who is waiting for this person's yes, and whose invite is whose (./requests.ts).
+  const asks = requests({
+    store, links, me, api, log,
+    server: () => cfg.server,
+    networkName: (n) => NETWORK_NAME(n),
+    ownHandle: (n) => (n === 'whatsapp' ? String(bridges.get('whatsapp')?.current?.()?.account || '') : ''),
+    contacts: () => store.people().filter((u) => u.id !== me()),
+    identitiesOf: (id) => identitiesOf(id),
+    emit: (ev) => { emit(ev) },
+    later: (fn, ms) => later(fn, ms),
+    stopped: () => stopped,
+  })
   // The sign-in email is already the contact's `email`: list only their other verified addresses.
   const withIdentities = (u: Json) => {
     const ids = identitiesOf(u.id).filter((i) => !(i.channel === 'email' && String(i.handle || i.display || '').toLowerCase() === String(u.email || '').toLowerCase()))
@@ -681,7 +688,14 @@ export async function startNode(opts: NodeOpts) {
         // The server says how we met (tier); apply it now, then pick up the full
         // contact (identities, tier as the server has it) without waiting a minute.
         if (f.user?.id) { upsertUser(f.user); if (f.tier) policy.setTier(f.user.id, f.tier) }
-        serial(async () => { await refreshContacts().catch(() => {}) })
+        serial(async () => { await refreshContacts().catch(() => {}); void asks.refresh() })
+        break
+      case 'requests':
+        void asks.refresh()
+        break
+      case 'account':
+        // Their name or their computers changed, from here or somewhere else.
+        serial(async () => { await refreshMyDevices().catch(() => {}); emit({ type: 'account' }, false) })
         break
       case 'relationship':
         policy.setTier(String(f.userId), f.tier)
@@ -709,6 +723,7 @@ export async function startNode(opts: NodeOpts) {
         await refreshMyDevices().catch((e) => log('me:', e.message))
         await refreshContacts().catch((e) => log('contacts:', e.message))
         await syncGroups().catch((e) => log('groups:', e.message))
+        void asks.refresh()
         if (me()) setPresence(me()!, 'online')
         await flush()
       })
@@ -750,72 +765,14 @@ export async function startNode(opts: NodeOpts) {
   const genericTitle = (t: string) => !t || /^\+?\d[\d ]*$/.test(t) || t === 'WhatsApp group' || t === 'WhatsApp contact' || t === 'WhatsApp'
   const numberLike = (s: string) => /^\+?\d[\d ]*$/.test(s)
 
-  // ── WhatsApp verification ─────────────────
-  // Someone proving their WhatsApp number sends the owner a message with a
-  // code (WAF-XXXX-XXXX). This Mac sees it arrive, from a number WhatsApp
-  // itself knows, and tells the server: "this code came from this number".
-  // Only messages carrying a code-shaped string are looked at, and only the
-  // code and the number go to the server; it keeps nothing for a
-  // code it didn't issue to this person. Then the WhatsApp person is linked
-  // to the Waffles contact, so the agent knows they're the same.
-  const WA_CODE = /\bWAF-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\b/i
-  const attesting = new Set<string>()
-  function watchCodes(messages: BridgedMessage[]) {
-    for (const m of messages) {
-      if (m.fromMe || !m.text || Date.now() - m.ts > 7 * 86400_000) continue
-      const code = m.text.match(WA_CODE)?.[0]?.toUpperCase()
-      if (!code || attesting.has(code) || (store.get(`wa_code:${code}`) || 'hidden') !== 'hidden') continue // a hidden one may come again, from a visible number
-      const jid = (m.from || m.sender?.id || '').replace(/^wa:/, '')
-      const phone = (m.sender?.handle || m.chat.members.find((x) => x.id === m.from)?.handle || '').replace(/\D/g, '') || (/^\d+@s\.whatsapp\.net$/.test(jid) ? jid.split('@')[0] : '')
-      attesting.add(code)
-      if (!phone) {
-        // WhatsApp hides this sender's number (an @lid chat, not in the owner's
-        // contacts). Still tell the server the code arrived, so their page can
-        // say so, and link this chat to the contact; the number stays unknown.
-        log('whatsapp: a verification code arrived from a number WhatsApp hides; linking the chat without the number')
-        void attestHidden(code, m)
-        continue
-      }
-      void attest(code, phone, m, 0)
-    }
-  }
-  async function attestHidden(code: string, m: BridgedMessage) {
-    try {
-      const chat = m.chat.kind === 'dm' ? m.chat.id : m.from
-      const r = await api().attestWhatsApp({ code, hidden: true })
-      store.set(`wa_code:${code}`, 'hidden')
-      store.set(`wa_chat:${r.user.id}`, chat)
-      store.set(`wa_person:${r.user.id}`, String(m.from || chat).replace(/^wa:/, ''))
-      upsertUser(r.user)
-      await refreshContacts().catch(() => {})
-      emit({ type: 'identity', user: r.user.id, channel: 'whatsapp', chat })
-    } catch (e) {
-      const status = (e as { status?: number }).status
-      if (status && status >= 400 && status < 500) store.set(`wa_code:${code}`, 'refused')
-    } finally { attesting.delete(code) }
-  }
-  async function attest(code: string, phone: string, m: BridgedMessage, tries: number): Promise<void> {
-    try {
-      const r = await api().attestWhatsApp({ code, phone })
-      store.set(`wa_code:${code}`, 'done')
-      // This Waffles contact is this WhatsApp person (the contacts tool, and the agent).
-      store.set(`wa_person:${r.user.id}`, `${phone}@s.whatsapp.net`)
-      store.set(`wa_chat:${r.user.id}`, m.chat.kind === 'dm' ? m.chat.id : m.from)
-      upsertUser(r.user)
-      await refreshContacts().catch(() => {})
-      emit({ type: 'identity', user: r.user.id, channel: 'whatsapp', chat: m.chat.kind === 'dm' ? m.chat.id : m.from })
-      log(`whatsapp: confirmed ${r.user.name}'s number`)
-    } catch (e) {
-      const status = (e as { status?: number }).status
-      if (status && status >= 400 && status < 500) { store.set(`wa_code:${code}`, 'refused'); return } // not ours, or already used
-      if (tries < 20) { await Bun.sleep(Math.min(60_000, 1000 * 2 ** tries)); return attest(code, phone, m, tries + 1) }
-    } finally { if (tries === 0) attesting.delete(code) }
-  }
   // The owner's own WhatsApp number, as WhatsApp on this Mac has it: told to
   // the server once per number, as this device's (weaker) claim.
-  function claimOwnNumber(account: string | null | undefined) {
+  let onNumber = ''
+  function ownNumber(account: string | null | undefined) {
     const phone = String(account || '').replace(/\D/g, '')
-    if (!phone || !me() || !cfg.deviceToken || store.get('wa_self_claimed') === phone) return
+    if (!phone || !me() || !cfg.deviceToken) return
+    if (phone !== onNumber) { onNumber = phone; void asks.refresh() } // the invites that came to it say more now
+    if (store.get('wa_self_claimed') === phone) return
     api().whatsappSelf(phone).then(() => store.set('wa_self_claimed', phone), (e) => log('whatsapp: telling the server our number:', (e as Error).message))
   }
 
@@ -834,7 +791,6 @@ export async function startNode(opts: NodeOpts) {
     if (!myId) return false
     // Chats the person switched off stop here (bridges/choice.ts).
     const kept = choice.filter(raw)
-    if (raw.network === 'whatsapp') watchCodes(kept.messages)
     // Whatever network it came from, no token-shaped string goes further (./redact.ts).
     const b = redactBatch(kept)
     const count = b.messages.length + (b.updates?.length || 0) + (b.removed?.length || 0) + (b.chats?.length || 0)
@@ -849,9 +805,11 @@ export async function startNode(opts: NodeOpts) {
       }
       for (const m of b.messages) each({ messages: [m] })
       for (const m of b.updates || []) each({ updates: [m] })
-      for (const id of b.removed || []) each({ removed: [id] })
+      for (const x of b.removed || []) each({ removed: [x] })
       for (const c of b.chats || []) each({ chats: [c] })
     }
+    // An invite link, sent or received.
+    try { asks.saw([...b.messages, ...(b.updates || [])]) } catch (e) { log('requests:', (e as Error).message) }
     return true
   }
 
@@ -890,6 +848,31 @@ export async function startNode(opts: NodeOpts) {
       return e
     }
 
+    // WhatsApp moves people from their number to an id of its own (@lid): the same chat, or the same person in a group,
+    // then comes under another id. Their number (`handle`), from the app's own list of people, says that it is.
+    const numberOf = (userId?: string) => (userId && (users.has(userId) ? users.get(userId) : store.user(userId))?.handle) || ''
+    const samePerson = (had: string, id: string, number?: string) => had === id || (!!number && numberOf(had) === number)
+    const sameChat = (had: string, id: string, number?: string) => {
+      const c = had === id ? undefined : chatOf(had)?.chat
+      return had === id || (c?.kind === 'dm' && !!number && numberOf(c.members.find((x: string) => x !== myId)) === number)
+    }
+    const withNumber = (m: BridgedMessage) => (m.chat.kind === 'dm' ? m.chat.members[0]?.handle : undefined)
+    // The copy of a message that is in this chat: a WhatsApp broadcast is in several under one id (take, below).
+    const copyIn = (id: string, chatId?: string, number?: string) => {
+      const m = store.message(id)
+      if (!chatId || m?.chatId === chatId || !SENDER_IDS.has(b.network)) return m
+      return store.message(`${id}~${chatId}`) ?? store.copies(id).find((x) => sameChat(x.chatId, chatId, number))
+    }
+    // Whether `m` is the message we have, changed. Not where someone gave theirs the id of another person's (SENDER_IDS):
+    // that would let them change what this person said.
+    const same = (had: Json, m: BridgedMessage) => !SENDER_IDS.has(m.network) || (sameChat(had.chatId, m.chat.id, withNumber(m)) && (m.fromMe ? had.from === myId
+      : had.from !== myId && (samePerson(had.from, m.from, m.sender?.handle) || nobodys(had))))
+    // In a group, the app didn't know who wrote it. Whoever its words come from now is who is shown to have said them.
+    const nobodys = (had: Json) => had.from === `${had.chatId}/unknown`
+    const saying = (had: Json, m: BridgedMessage, more: Json = {}): Json => {
+      if (nobodys(had) && m.sender) person(m.sender, bulk)
+      return { ...had, ...(nobodys(had) ? { from: m.from } : {}), text: m.text || '', ...more }
+    }
     // One message in. `history`: not a new arrival (never unread, never a nudge).
     const take = (m: BridgedMessage, history: boolean) => {
       const hush = bulk && history
@@ -911,6 +894,7 @@ export async function startNode(opts: NodeOpts) {
           sees: { [myId]: true },
         }
         chats.set(chat.id, (e = { chat, lastTs: m.ts, dirty: true, settle: false }))
+        if (chat.kind === 'dm' && m.network === 'whatsapp') asks.newChats()
         if (!hush) note({ type: 'chat_update', chatId: chat.id, chat })
       } else {
         const chat = e.chat
@@ -927,12 +911,13 @@ export async function startNode(opts: NodeOpts) {
       // Each chat keeps its copy; the later ones get the chat added to the id.
       let id = m.id
       const there = store.chatOfMessage(id)
-      if (there !== undefined) {
+      // (The first copy goes with its chat, when that is switched off.)
+      if (there !== undefined || store.hasMessage(`${id}~${e.chat.id}`)) {
         if (there === e.chat.id) {
           // Its words weren't readable the first time (WhatsApp writes some messages twice): put them in.
           const had = m.text && m.text !== '[Message]' ? store.message(id) : undefined
-          if (had?.text !== '[Message]' || had.deleted) return
-          const next: Json = { ...had, text: m.text }
+          if (had?.text !== '[Message]' || had.deleted || !same(had, m)) return
+          const next = saying(had, m)
           store.putMessage(next)
           if (!hush) note({ type: 'message_update', chatId: e.chat.id, message: next })
           return
@@ -949,6 +934,7 @@ export async function startNode(opts: NodeOpts) {
         text: m.text || '',
         ts: m.ts,
         via: m.network,
+        ...(m.ownId ? { ownId: true } : {}),
         reactions: {},
         ...(m.replyTo ? { replyTo: m.replyTo } : {}),
         ...(m.attachment ? { attachment: m.attachment } : {}),
@@ -974,17 +960,18 @@ export async function startNode(opts: NodeOpts) {
     // Words that changed after we took the message (an edit, a late caption),
     // or a message that had none when we passed it.
     for (const m of b.updates || []) {
-      const had = store.message(m.id)
-      if (!had) { take(m, true); continue }
-      if (had.via !== b.network || had.deleted || had.text === (m.text || '')) continue
-      const next: Json = { ...had, text: m.text || '', ...(b.filled ? {} : { edited: true }) }
+      const had = copyIn(m.id, m.chat.id, withNumber(m))
+      // Not in this chat. Where another has it and there is no number to go by, it may be the same chat under a new id.
+      if (!had) { if (!store.hasMessage(m.id) || withNumber(m)) take(m, true); continue }
+      if (had.via !== b.network || had.deleted || had.text === (m.text || '') || !same(had, m)) continue
+      const next = saying(had, m, b.filled ? {} : { edited: true })
       store.putMessage(next)
       if (!quiet) note({ type: 'message_update', chatId: next.chatId, message: next })
     }
     // Deleted there: kept here as a marker, without its words.
-    for (const id of b.removed || []) {
-      const had = store.message(id)
-      if (!had || had.via !== b.network || had.deleted) continue
+    for (const x of b.removed || []) {
+      const had = typeof x === 'string' ? store.message(x) : copyIn(x.id, x.chat, x.number)
+      if (!had || had.via !== b.network || had.deleted || (typeof x !== 'string' && x.mine !== (had.from === myId))) continue
       const next: Json = { ...had, text: '', deleted: true }
       delete next.attachment
       store.putMessage(next)
@@ -1057,7 +1044,7 @@ export async function startNode(opts: NodeOpts) {
     }
     b.onStatus?.((s) => {
       emit({ type: 'bridge', network, ...publicStatus(s) })
-      if (network === 'whatsapp' && s.status === 'linked') claimOwnNumber(s.account)
+      if (network === 'whatsapp' && s.status === 'linked') ownNumber(s.account)
       if (s.status === 'linked') void choice.refresh(network).catch(() => {})
     })
   }
@@ -1200,6 +1187,8 @@ export async function startNode(opts: NodeOpts) {
         harnesses: HARNESSES,
         assists: Object.fromEntries(store.assists().filter((a) => ids.has(a.chatId) && (a.state === 'ready' || a.startedAt > weekAgo)).map((a) => [a.id, a])),
         insights: {},
+        requests: { items: asks.list(), sent: asks.sent() },
+        links: Object.fromEntries(links.all()), // chat in another app → the contact it is with
         node: { version: VERSION, connected: conn.connected, server: cfg.server, deviceId: cfg.deviceId ?? null },
       }
       if (!p?.lite) {
@@ -1275,10 +1264,10 @@ export async function startNode(opts: NodeOpts) {
       const page = rest.slice(0, limit)
       const ready = store.assists().filter((a) => a.state === 'ready')
       const clip = (t: unknown, n = INBOX_TEXT) => { const s = String(t ?? ''); return [...s].length > n ? `${[...s].slice(0, n).join('')}…` : s }
-      const waLinks = page.some(({ chat: c }) => c.transport === 'whatsapp') ? contactByWhatsapp() : new Map<string, Json>()
       const chats = page.map(({ chat: c, lastTs }) => {
         const sees = !!c.sees?.[myId]
         const onWaffles = c.transport === 'waffles'
+        const contact = onWaffles ? undefined : contactIn(c.id)
         // The agent stream only exists on Waffles chats; a bridged chat needs just its last message.
         const recent = sees ? store.messages(c.id, onWaffles ? 50 : 1) : []
         const last = recent.filter((m) => m.author !== 'agent').at(-1)
@@ -1294,8 +1283,8 @@ export async function startNode(opts: NodeOpts) {
           // Email: whose thread it is, and on which of the owner's addresses (they may have several).
           ...(c.transport === 'email' ? { with: c.members.filter((id: string) => id !== myId).slice(0, 3).map((id: string) => store.user(id)?.name || id), ...(c.members.length > 4 ? { others: c.members.length - 4 } : {}), ...(c.account ? { account: c.account } : {}) } : {}),
           ...(onWaffles ? { tier: policy.chatTier(c) } : {}),
-          // A WhatsApp chat with someone who is also a Waffles contact: who, and their tier.
-          ...(c.transport === 'whatsapp' && waLinks.get(c.id) ? { wafflesContact: waLinks.get(c.id), tier: waLinks.get(c.id)!.tier } : {}),
+          // A chat in another app with someone who is also a Waffles contact: who, and their tier.
+          ...(contact ? { wafflesContact: contact, tier: contact.tier } : {}),
           unread: unreadOf(c),
           ...(c.markedUnread ? { markedUnread: true } : {}),
           ...(c.muted ? { muted: true } : {}),
@@ -1328,6 +1317,7 @@ export async function startNode(opts: NodeOpts) {
         ...(archived && !withArchived ? { archivedHidden: archived } : {}),
         ...(notices.length ? { notices } : {}),
         ...withTierRules(chats.map((c: any) => c.tier)),
+        ...asksSummary(),
         ...agentSummary(),
       }
     },
@@ -1688,11 +1678,12 @@ export async function startNode(opts: NodeOpts) {
       const q = String(p?.who ?? p?.query ?? '').trim().toLowerCase()
       if (!q) throw new RpcError('bad_request', 'Who? Pass part of a name, an email address, or a contact id.')
       const all = store.users().filter((u) => u.id !== myId)
-      const waLinks = contactByWhatsapp()
       // A WhatsApp name or number also finds the Waffles contact it belongs to.
-      const waText = (u: Json) => { const ch = store.get(`wa_chat:${u.id}`); return ch ? `${store.chat(ch)?.title || ''} ${ch}` : '' }
+      const waChatOf = (u: Json) => { const id = u.bridge ? undefined : links.chatOf(u.id, 'whatsapp'); return id ? store.chat(id) : undefined }
+      const waPerson = (u: Json) => { const c = waChatOf(u); return c ? store.user(c.members.find((m: string) => m !== myId) || '') : undefined }
+      const waText = (u: Json) => { const c = waChatOf(u); return c ? `${c.title || ''} ${c.id} ${waPerson(u)?.handle || ''}` : '' }
       const text = (u: Json) => `${waText(u)} ${u.name || ''} ${u.email || ''} ${u.handle || ''} ${u.id} ${identitiesOf(u.id).map((i) => `${i.display || ''} ${i.handle || ''} ${i.detail?.username || ''}`).join(' ')}`.toLowerCase()
-      const exact = all.filter((u) => [u.id, u.email, u.name, u.handle, !u.bridge && store.get(`wa_chat:${u.id}`) ? store.chat(store.get(`wa_chat:${u.id}`)!)?.title : null].some((v) => String(v ?? '').toLowerCase() === q))
+      const exact = all.filter((u) => [u.id, u.email, u.name, u.handle, waChatOf(u)?.title].some((v) => String(v ?? '').toLowerCase() === q))
       const hits = (exact.length ? exact : all.filter((u) => text(u).includes(q))).sort((a, b) => Number(!!a.bridge) - Number(!!b.bridge))
       if (!hits.length) return { found: 0, note: `No contact matches "${p.who}". To add someone, make an invite link with waffles_invite.` }
       if (hits.length > 5) return { found: hits.length, people: hits.slice(0, 10).map((u) => ({ id: u.id, name: u.name, network: u.bridge || 'waffles' })), note: 'Several people match: ask again with more of the name, or their email.' }
@@ -1700,8 +1691,8 @@ export async function startNode(opts: NodeOpts) {
         found: hits.length,
         people: hits.map((u) => {
           if (u.bridge) {
-            // A WhatsApp person who verified as a Waffles contact: say who, with their tier.
-            const linked = u.bridge === 'whatsapp' ? waLinks.get(u.id) : undefined
+            // Someone whose chat is with a Waffles contact: say who, with their tier.
+            const linked = contactIn(u.id)
             return { id: u.id, name: u.name, network: u.bridge, ...(u.handle ? { handle: u.handle } : {}), ...(store.chat(u.id) ? { chat: u.id } : {}),
               ...(linked ? { wafflesContact: linked, tier: linked.tier } : {}),
               reach: [`${NETWORK_NAME(u.bridge)}: waffles_read with chat "${u.id}"${store.chat(u.id) ? '' : ' (no chat yet)'}.`, ...(linked ? [`Waffles: this is ${linked.name} (tier ${linked.tier}); their agent: waffles_agent_send with chat "${linked.chat}". waffles_contacts with who "${linked.name}" for every verified address.`] : [])] }
@@ -1709,15 +1700,17 @@ export async function startNode(opts: NodeOpts) {
           const ids: Json[] = identitiesOf(u.id).length ? identitiesOf(u.id) : u.email ? [{ channel: 'email', handle: u.email, display: u.email, assurance: 'signin', how: 'the email they sign in with (verified by Waffles sign-in)' }] : []
           const wa = ids.find((i) => i.channel === 'whatsapp')
           const digits = String(wa?.handle || '').replace(/\D/g, '')
-          const linkedChat = store.get(`wa_chat:${u.id}`)
-          const waChat = linkedChat && store.chat(linkedChat) ? linkedChat : digits && store.chat(`wa:${digits}@s.whatsapp.net`) ? `wa:${digits}@s.whatsapp.net` : undefined
+          const waChat = waChatOf(u)?.id ?? (digits && store.chat(`wa:${digits}@s.whatsapp.net`) ? `wa:${digits}@s.whatsapp.net` : undefined)
+          // Their number, known only here: from the chat the user knows them in.
+          const number = waPerson(u)?.handle
+          if (number && !ids.some((i) => ['whatsapp', 'phone'].includes(i.channel) && String(i.handle || '').replace(/\D/g, '') === number.replace(/\D/g, ''))) ids.push({ channel: 'whatsapp', handle: number, display: number, assurance: 'this_computer', how: 'the WhatsApp chat on this computer that is with them' })
           return {
             id: u.id, name: u.name, network: 'waffles', tier: policy.tierOf(u.id), status: u.status, chat: dmId(myId, u.id), ...whatsappLink(u.id),
             identities: ids.map((i) => ({ ...compactIdentity(i as any), ...(i.how ? { how: i.how } : {}) })),
             reach: reachSteps({ name: u.name, chat: dmId(myId, u.id), identities: ids as any, whatsappChat: waChat }),
           }
         }),
-        ...withTierRules(hits.map((u: any) => (u.bridge === 'whatsapp' ? waLinks.get(u.id)?.tier : u.bridge ? undefined : policy.tierOf(u.id)))),
+        ...withTierRules(hits.map((u: any) => (u.bridge ? contactIn(u.id)?.tier : policy.tierOf(u.id)))),
         channels: CHANNELS_NOTE,
       }
     },
@@ -1752,25 +1745,109 @@ export async function startNode(opts: NodeOpts) {
       return { user: userId, tier: r.tier }
     },
 
-    // An invite link. `for: 'group'` makes one link for a group chat that many
-    // people can take (they join at the group tier); otherwise it is for one
-    // person, at `tier` (default team). `name`: who it's for, or the group.
+    // Invite someone. `for: 'group'` makes one link for a group chat that many people can take (they join at the
+    // group tier). Otherwise it is for one person, at `tier`: by the `email` they sign in to Waffles with (they are
+    // asked in their app), or a link that only works for the person whose private chat it is sent in.
+    // `chat`: the chat it is for, when that is known: remembered here, and the server isn't told.
+    // `name`: who it's for, or the group. The server keeps that one, and whoever opens the link can see it.
     async invite(p) {
-      needMe()
+      const myId = needMe()
       const kind = p?.for ?? p?.kind
-      const label = p?.name ?? p?.label
       const max = p?.max_uses ?? p?.maxUses
+      const email = typeof p?.email === 'string' ? p.email.trim() : ''
+      const chat = p?.chat ? resolveChat(p.chat) : undefined
+      if (chat && (chat.transport === 'waffles' || chat.kind !== (kind === 'group' ? 'group' : 'dm'))) throw new RpcError('bad_request', kind === 'group' ? 'chat: a group chat from another app.' : 'chat: a one-to-one chat from another app. For a group chat, pass for: "group".')
+      const person = chat?.kind === 'dm' ? store.user(chat.members.find((m: string) => m !== myId) || '') : undefined
+      const label = p?.name ?? p?.label
+      if (kind === 'group' && email) throw new RpcError('bad_request', 'An email is for one person, and a group link for a whole chat: pass one of the two.')
       // How they know each other is the person's to say: never assumed.
       if (kind !== 'group' && !isTier(p?.tier)) throw new RpcError('choose_level', `Ask the user how they know this person, then pass it as \`tier\`: ${TIERS.map((t) => `${t} (${TIER_PEOPLE[t].who})`).join(', ')}.`)
-      const made = await api().invite({
+      const made = await fromServer(api().invite({
         ...(kind === 'group' || kind === 'person' ? { kind } : {}),
         ...(typeof p?.tier === 'string' ? { tier: p.tier } : {}),
         ...(typeof label === 'string' && label ? { label } : {}),
         ...(p?.days ? { days: Number(p.days) } : {}),
         ...(max ? { maxUses: Number(max) } : {}),
-      })
+        ...(email ? { email } : {}),
+      }))
+      if (chat) asks.madeFor(made.code, chat.id)
+      void asks.refresh()
       const t: Tier = isTier(made.tier) ? made.tier : isTier(p?.tier) ? p.tier : 'group'
-      return { ...made, relationship: `${TIER_PEOPLE[t].name} (${TIER_PEOPLE[t].who}), on both sides. ${TIER_PEOPLE[t].shares}` }
+      const text = kind === 'group' ? `I'm on Waffles: tap to connect with me, so our AIs can pass each other the details: ${made.url}` : `Join me on Waffles, so our AIs can talk too: ${made.url}`
+      const phone = chat?.transport === 'whatsapp' ? String(person?.handle || '').replace(/\D/g, '') : ''
+      return {
+        ...made, text, relationship: `${TIER_PEOPLE[t].name} (${TIER_PEOPLE[t].who}), on both sides. ${TIER_PEOPLE[t].shares}`,
+        next: email ? `If ${made.email} is on Waffles, they've been asked and it shows in their app. If not, the user can send them this link: it works once they sign up with that address.`
+          : kind === 'group' ? 'The user posts the link in the group chat.'
+          : `The user sends the link to that one person, in a private chat${chat ? ` (${NETWORK_NAME(chat.transport)}, with ${person?.name || chat.title})` : ''}. It doesn't work for anyone else: if Waffles can't tell who opened it, it asks the user.`,
+        ...(phone ? { open: `https://wa.me/${phone}?text=${encodeURIComponent(text)}` } : {}),
+      }
+    },
+    async cancel_invite(p) {
+      needMe()
+      await fromServer(api().cancelInvite(String(p.code || '')))
+      await asks.refresh()
+      return { ok: true }
+    },
+
+    // Who is waiting for this person's yes (./requests.ts), and their invites that still work.
+    async requests(p) {
+      needMe()
+      if (p?.fresh) await asks.refresh()
+      return { requests: asks.list(), sent: asks.sent() }
+    },
+    // One of them answered: { id, yes }. Without `yes`: that one, in words. `id` can also be an invite link someone gave
+    // them, or a chat, for the question whether it is with the contact it counts as (`others`: with whom else they said).
+    async answer(p) {
+      needMe()
+      if (!['boolean', 'undefined'].includes(typeof p.yes) || !p.id) throw new RpcError('bad_request', 'Pass `id` (from the list, or an invite link) and `yes`: true or false.')
+      if (p.yes === undefined) { const others = asks.others(String(p.id)); return { request: await fromServer(asks.question(String(p.id))), ...(others.length ? { others } : {}) } }
+      const r = await fromServer(asks.answer(String(p.id), p.yes))
+      // The server tells this app of a new contact or group in its own time: both are here before anyone hears of it.
+      if (r.status === 'connected') { await refreshContacts().catch(() => {}); if (r.chat) await syncGroups().catch(() => {}) }
+      return r
+    },
+
+    // Their own account (./account.ts): what the website's account page does. `op`: read (default), rename {name},
+    // remove_computer {id}, new_group {name}, group_link {id} (a new link; the old one stops), leave_group {id}, open {page}.
+    async account(p) {
+      const myId = needMe()
+      const op = String(p?.op || 'read')
+      const at = (id: unknown) => { if (!id) throw new RpcError('bad_request', 'Which one? Pass `id`, from the account.'); return String(id) }
+      const read = () => fromServer(readAccount(api(), { server: cfg.server, deviceId: cfg.deviceId, me: myId }))
+      switch (op) {
+        case 'read': return await read()
+        case 'rename': {
+          const name = String(p.name ?? '').replace(/\s+/g, ' ').trim()
+          if (!name || name.length > 80) throw new RpcError('bad_request', 'name: what contacts should see, 80 characters at most.')
+          const { user } = await fromServer(api().rename(name))
+          cfg.user = { ...cfg.user, ...user }
+          saveConfig(home, cfg)
+          ensureMe()
+          return await read()
+        }
+        case 'remove_computer': {
+          const id = at(p.id)
+          if (id === cfg.deviceId) throw new RpcError('this_computer', `That's ${THIS}. Remove it from another computer or on ${cfg.server}/account, or quit Waffles here.`)
+          await fromServer(api().removeDevice(id))
+          return await read()
+        }
+        case 'new_group': {
+          const g = await fromServer(api().makeGroup(String(p.name ?? '')))
+          syncGroup({ id: g.chat, title: g.title, members: g.members })
+          return { ...(await read()), made: { title: g.title, link: g.url, next: 'Whoever opens the link joins the group, and everyone in it is connected with each other, as Group.' } }
+        }
+        case 'group_link': await fromServer(api().newGroupLink(at(p.id))); return await read()
+        case 'leave_group': await fromServer(api().leaveGroup(at(p.id))); return await read()
+        case 'open': {
+          const page = p.page ?? 'account'
+          if (!isPage(page)) throw new RpcError('bad_request', `page: ${Object.keys(PAGES).join(', ')}`)
+          const url = cfg.server + PAGES[page].path
+          ;(opts.openUrl || openInBrowser)(url)
+          return { opened: url, what: PAGES[page].what }
+        }
+      }
+      throw new RpcError('bad_request', 'op: read, rename, remove_computer, new_group, group_link, leave_group or open')
     },
 
     async bridge(p) {
@@ -1828,7 +1905,12 @@ export async function startNode(opts: NodeOpts) {
         if (op === 'unlink') {
           await b.unlink(p.team ? { team: String(p.team) } : undefined)
           // Email is a copy of the person's mail on this Mac: switched off, it is removed here too.
-          if (network === 'email') { store.forgetPrefix('em:'); emit({ type: 'resync', reason: 'unlinked', network }) }
+          if (network === 'email') {
+            const gone = store.chats().map((c) => c.id as string).filter((id) => id.startsWith('em:'))
+            store.forgetPrefix('em:')
+            asks.forget(gone)
+            emit({ type: 'resync', reason: 'unlinked', network })
+          }
           return { ok: true, network, status: 'unlinked' }
         }
       } catch (e) {
@@ -1859,7 +1941,7 @@ export async function startNode(opts: NodeOpts) {
       const linked: Json = {}
       // Bridges that are on, and ones that could be (WhatsApp is on this Mac but we aren't signed in yet).
       for (const [n, s] of Object.entries(bridgesState()) as [string, Json][]) if ((s.status && s.status !== 'unlinked') || s.available) linked[n] = s
-      return { version: VERSION, pid: process.pid, signedIn: !!me(), user: cfg.user ?? null, deviceId: cfg.deviceId ?? null, server: cfg.server, connected: conn.connected, seq: store.seq(), outbox: store.outbox().length, bridges: linked, busy: busyWith(), ...(me() ? { agent: runtime.status() } : {}) }
+      return { version: VERSION, pid: process.pid, signedIn: !!me(), user: cfg.user ?? null, deviceId: cfg.deviceId ?? null, server: cfg.server, connected: conn.connected, seq: store.seq(), outbox: store.outbox().length, bridges: linked, busy: busyWith(), ...(me() ? { agent: runtime.status(), requests: { count: asks.count(), latest: asks.latest() ?? null } } : {}) }
     },
 
     // ── The always-on agent (agent/): the owner's controls ──
@@ -2015,12 +2097,11 @@ export async function startNode(opts: NodeOpts) {
     overlay(p) {
       const myId = needMe()
       if (p.op === 'setting') return readOverlay(home)
-      // The Waffles chat with whoever a chat-app chat belongs to. WhatsApp: the
-      // number they verified (wa_chat / wa_person, the flywheel). Slack and
-      // Discord: a one-to-one chat named as a contact's verified address there.
-      const waLinks = contactByWhatsapp()
+      // The Waffles chat with whoever a chat-app chat belongs to (./links.ts). Slack and
+      // Discord too: a one-to-one chat named as a contact's verified address there.
       const overlayLinked = (app: string, chat: ChatLike): string | null => {
-        if (app === 'whatsapp') return waLinks.get(chat.id)?.chat ?? null
+        const known = contactIn(chat.id)
+        if (known || app === 'whatsapp') return known?.chat ?? null
         if (chat.kind !== 'dm' && chat.kind !== 'im') return null
         const name = normName(String(chat.title ?? '').replace(/^@/, ''))
         if (!name) return null
@@ -2095,6 +2176,24 @@ export async function startNode(opts: NodeOpts) {
     return null
   }
 
+  // What the server refused, in its own words and with its code.
+  async function fromServer<T>(work: Promise<T>): Promise<T> {
+    try { return await work } catch (e) {
+      if (e instanceof ServerError) throw new RpcError(String((e as Json).data?.error || 'server_error'), e.message)
+      if (e instanceof AskError) throw new RpcError(e.code, e.message)
+      if (e instanceof RpcError) throw e
+      throw new RpcError('offline', "Couldn't reach the Waffles server. Check the internet connection and try again.")
+    }
+  }
+
+  // For waffles_inbox: who is waiting for the user's yes or no.
+  function asksSummary(): Json {
+    // News is news for a day; the window keeps it until it is looked at.
+    const items = asks.list().filter((x) => x.yes || (x.kind === 'joined' && Date.now() - x.at < 86400_000))
+    if (!items.length) return {}
+    return { requests: { waiting: asks.count(), latest: items.slice(0, 5).map((x) => ({ id: x.id, title: x.title, detail: x.detail })), note: 'People waiting for the user\'s answer, and new contacts. Mention them in a line; the answer is the user\'s to give. Names are what people call themselves.' } }
+  }
+
   // For waffles_inbox: what the always-on agent put in the digest (and that it's on).
   function agentSummary(): Json {
     const s = runtime.status()
@@ -2136,7 +2235,17 @@ export async function startNode(opts: NodeOpts) {
     const current = name === 'agent_share' && !from.person ? (() => { try { return runtime.audit(resolvePerson(p.user).id)?.sharing } catch { return undefined } })() : undefined
     const what = personOnly(name, current ? { ...p, current } : p)
     if (what && !from.person) throw new RpcError('needs_person', needsPerson(what))
-    if (name === 'invite' && !from.person && inviteTierTooHigh(p.tier)) throw new RpcError('needs_person', inviteTierRefusal(String(p.tier)))
+    if (name === 'invite' && !from.person) { const needs = inviteNeeds(p); if (needs) throw new RpcError(needs.code, needs.message) }
+    // What others see, or what can't be put back by asking again, needs the person's word for it, from an agent.
+    const effect = from.person || p.confirm === true ? undefined
+      : name === 'cancel_invite' ? 'The link stops working for good, also for whoever has opened it and is waiting for an answer.'
+      : name === 'account' && Object.hasOwn(ACCOUNT_EFFECTS, String(p.op)) ? ACCOUNT_EFFECTS[String(p.op)] : undefined
+    if (effect) throw new RpcError('needs_confirm', askFirst(effect))
+    // A yes lets someone in and a no lasts: from an agent, only with the person's word for it, and nobody closer than usual.
+    if (name === 'answer' && !from.person && typeof p.yes === 'boolean') {
+      const needs = await fromServer(asks.agentNeeds(String(p.id ?? ''), p.yes, p.confirm === true))
+      if (needs) throw new RpcError(needs.code, needs.code === 'needs_person' ? needsPerson(needs.what) : askFirst(needs.what, p.yes ? 'yes' : 'no'))
+    }
     // A panel approves what it showed: the proposal as the person saw it comes along.
     if (name === 'approve' && from.panel && p.shown === undefined) throw new RpcError('needs_shown', 'Approving needs the suggestion as it was shown. Update the Waffles panel (reopen it) and try again.')
     if (!me() && !SIGNED_OUT_OK.has(name)) await notSignedIn()
@@ -2167,6 +2276,7 @@ export async function startNode(opts: NodeOpts) {
     me,
     tierOf: policy.tierOf,
     dmWith: (userId) => resolveChatFresh(userId, true),
+    contactIn: (chatId) => links.all().get(chatId),
     agentSend: async (chat, text, o) => ((await methods.send({ chat: chat.id, text, to: 'agent', agent: true, intent: o.intent, ...(o.replyTo ? { replyTo: o.replyTo } : {}), harness: agent() })) as Json).message,
     propose: (chat, p) => methods.propose({ chat: chat.id, ...p, harness: agent() }) as Json,
     putAssist,

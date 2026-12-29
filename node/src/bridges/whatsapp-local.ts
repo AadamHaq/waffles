@@ -153,7 +153,7 @@ type Row = {
   pk: number; opt: number | null; type: number; me: number; text: string | null; date: number; sid: string | null; caption: string | null
   jid: string; chat: string | null; stype: number; removed: number | null; memberJid: string | null; memberName: string | null; memberFirst: string | null
 }
-type Seen = { opt: number; sid: string | null; date: number }
+type Seen = { opt: number; sid: string | null; date: number; me: number | null; jid: string | null }
 
 const validCursor = (c: unknown): c is number => typeof c === 'number' && Number.isInteger(c) && c > 0
 
@@ -623,6 +623,7 @@ export class WhatsAppLocalBridge implements Bridge {
     // Nobody to hand anything to yet: read nothing, move nothing.
     if (!this.deliver({ network: 'whatsapp', messages: [] })) { this.holdBack(); return 0 }
     this.retry = false
+    if (now - this.whoseAt > (this.state.account ? 10 * 60_000 : 30_000)) this.whose()
     let n = 0
     try {
       const db = this.open()
@@ -794,7 +795,7 @@ export class WhatsAppLocalBridge implements Bridge {
       for (const m of messages) this.known.delete(m.chat.id)
       if (messages.length && !this.deliver({ network: 'whatsapp', messages })) { this.holdBack(); break }
       n += messages.length
-      for (const r of rows) this.seen?.set(r.pk, { opt: r.opt ?? 0, sid: r.sid, date: r.date })
+      for (const r of rows) this.seen?.set(r.pk, { opt: r.opt ?? 0, sid: r.sid, date: r.date, me: r.me, jid: r.jid })
       // Rows that aren't messages never match the query: step over them.
       cursor = rows.length < 500 ? Math.max(cursor, top, ...rows.map((r) => r.pk)) : rows[rows.length - 1].pk
       this.saveState({ cursor })
@@ -813,17 +814,21 @@ export class WhatsAppLocalBridge implements Bridge {
     if (!validCursor(this.state.cursor)) return
     const days = this.opts.refreshDays ?? 3
     const since = Date.now() / 1000 - APPLE_EPOCH - days * 86400
-    const rows = db.query('SELECT Z_PK pk, Z_OPT opt, ZSTANZAID sid, ZMESSAGEDATE date FROM ZWAMESSAGE WHERE ZMESSAGEDATE >= ? AND Z_PK <= ?').all(since, this.state.cursor!) as { pk: number; opt: number | null; sid: string | null; date: number }[]
+    const rows = db.query('SELECT m.Z_PK pk, m.Z_OPT opt, m.ZSTANZAID sid, m.ZMESSAGEDATE date, m.ZISFROMME me, s.ZCONTACTJID jid FROM ZWAMESSAGE m LEFT JOIN ZWACHATSESSION s ON s.Z_PK = m.ZCHATSESSION WHERE m.ZMESSAGEDATE >= ? AND m.Z_PK <= ?').all(since, this.state.cursor!) as (Omit<Seen, 'opt'> & { pk: number; opt: number | null })[]
     const next = new Map<number, Seen>()
     const changed: number[] = []
     for (const r of rows) {
-      next.set(r.pk, { opt: r.opt ?? 0, sid: r.sid, date: r.date })
+      next.set(r.pk, { opt: r.opt ?? 0, sid: r.sid, date: r.date, me: r.me, jid: r.jid })
       const prev = this.seen?.get(r.pk)
       if (!prev || prev.opt !== (r.opt ?? 0)) changed.push(r.pk)
     }
-    const removed: string[] = []
+    const removed: NonNullable<BridgeBatch['removed']> = []
+    const gone = (r: Pick<Seen, 'sid' | 'me' | 'jid'>) => {
+      const phone = this.phoneOf(r.jid || '')
+      removed.push({ id: waId(r.sid!), mine: !!r.me, ...(r.jid ? { chat: waId(r.jid) } : {}), ...(phone ? { number: `+${phone}` } : {}) })
+    }
     // A row that is gone (deleted "for me"), not one that just grew too old to watch.
-    if (this.seen) for (const [pk, v] of this.seen) if (!next.has(pk) && v.sid && v.date >= since + 60) removed.push(waId(v.sid))
+    if (this.seen) for (const [pk, v] of this.seen) if (!next.has(pk) && v.sid && v.date >= since + 60) gone(v)
     const updates: BridgedMessage[] = []
     for (let i = 0; i < changed.length; i += 400) {
       const part = changed.slice(i, i + 400)
@@ -831,7 +836,7 @@ export class WhatsAppLocalBridge implements Bridge {
       for (const r of full) {
         const m = this.wanted(r) ? this.toBridged(db, r, true) : null
         if (m) updates.push(m)
-        else if (r.sid && (r.stype === DM || r.stype === GROUP) && (r.type === DELETED || TEXT.has(r.type) || MEDIA[r.type])) removed.push(waId(r.sid))
+        else if (r.sid && (r.stype === DM || r.stype === GROUP) && (r.type === DELETED || TEXT.has(r.type) || MEDIA[r.type])) gone(r)
       }
     }
     if ((updates.length || removed.length) && !this.deliver({ network: 'whatsapp', messages: [], history: true, updates, removed })) return this.holdBack()
@@ -897,7 +902,7 @@ export class WhatsAppLocalBridge implements Bridge {
   start() {
     this.stopped = false
     if (this.opts.blocked) return
-    if (this.state.enabled) { this.widenOldDefault(); return this.run() }
+    if (this.state.enabled) { this.widenOldDefault(); this.whose(); return this.run() }
     // Never set up here, and WhatsApp's messages are on this Mac: switch on
     // by itself (reading only). Unlinking remembers "off".
     if (this.state.enabled === undefined && this.opts.autoLink !== false && existsSync(this.dbPath)) {
@@ -928,6 +933,18 @@ export class WhatsAppLocalBridge implements Bridge {
     this.log('whatsapp: the first import read the last year (the old default); now reading the rest of the history')
     this.saveState({ pending: { days: 0, perChat: b.perChat, chats: b.chats }, imported: { ...im, days: OLD_DEFAULT_DAYS } })
   }
+  // Whose WhatsApp it is: what comes in counts as sent to this number (../invites.ts). WhatsApp may write it down only after
+  // it was connected, and be signed in on another one later. So it is looked up again: at a start, when Connect is pressed,
+  // and now and then.
+  private whoseAt = 0
+  private whose() {
+    this.whoseAt = Date.now()
+    const acct = this.readAccount(), phone = phoneOfJid(acct?.jid || ''), account = `+${phone}`, accountName = acct?.name ?? null
+    if (!phone || account === this.state.account) return
+    this.selfJids = null
+    this.saveState({ account, accountName })
+    this.setStatus({ account, accountName })
+  }
   private run() {
     if (this.timer) return
     const ms = this.opts.pollMs ?? 1000
@@ -946,6 +963,7 @@ export class WhatsAppLocalBridge implements Bridge {
   async link() {
     if (this.st.status === 'linked') {
       await this.openIfClosed()
+      this.whose()
       this.run()
       return { status: 'linked', account: this.st.account ?? null, accountName: this.st.accountName ?? null }
     }

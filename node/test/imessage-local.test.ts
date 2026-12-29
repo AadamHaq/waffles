@@ -98,6 +98,18 @@ describe('which computers have it', () => {
   })
 })
 
+test('a text message has an id of its own on each phone, and says so; an iMessage has one for both', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'waffles-im-sms-')), im = fakeMessages(join(home, 'Messages')), got = new Map<string, BridgedMessage>()
+  im.chat(MUM); im.chat(MUM, { service: 'SMS', key: 'green' }); im.chat(PRIYA, { service: 'RCS' })
+  im.message(MUM, 'a blue one', { fromMe: true }); im.message('green', 'a green one', { fromMe: true }); im.message(PRIYA, 'one more')
+  const b = new IMessageLocalBridge({ home, dataDir: im.dir, contactsDir: join(home, 'none'), pollMs: 20 })
+  b.onMessage((m) => void got.set(m.text!, m))
+  await b.link()
+  await until(() => got.size === 3, 'all three')
+  expect([got.get('a blue one')!.ownId, got.get('a green one')!.ownId, got.get('one more')!.ownId]).toEqual([undefined, true, true])
+  await b.stop(); im.close()
+})
+
 describe('the bridge by itself', () => {
   let im: FakeMessages
   let home: string
@@ -200,9 +212,16 @@ describe('the bridge by itself', () => {
     im.edit(a, 'see you at 7')
     await until(() => batches.some((x) => x.updates?.some((m) => m.id === `im:${a}` && m.text === 'see you at 7')), 'the edit')
     im.unsend(b)
-    await until(() => batches.some((x) => x.removed?.includes(`im:${b}`)), 'the unsend')
+    const gone = (guid: string, mine: boolean) => batches.some((x) => x.removed?.some((r) => Bun.deepEquals(r, { id: `im:${guid}`, mine })))
+    await until(() => gone(b, false), 'the unsend')
     im.remove(c)
-    await until(() => batches.some((x) => x.removed?.includes(`im:${c}`)), 'the delete')
+    await until(() => gone(c, false), 'the delete')
+    // Which side's it was goes along: whoever writes in iMessage picks their message's id.
+    const [d, e] = ['unsent by me', 'deleted by me'].map((t) => im.message(MUM, t, { fromMe: true }))
+    await until(() => got.some((m) => m.text === 'deleted by me'), 'my two messages')
+    await bridge.poll(true)
+    im.unsend(d!); im.remove(e!)
+    await until(() => gone(d!, true) && gone(e!, true), 'mine, unsent and deleted')
   })
 
   test('what was not taken is offered again, and nothing comes twice after a restart', async () => {

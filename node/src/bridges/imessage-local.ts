@@ -121,10 +121,10 @@ type State = {
 }
 type Row = {
   pk: number; guid: string | null; text: string | null; body: Uint8Array | null; date: number; me: number; att: number | null
-  edited: number | null; retracted: number | null; reply: string | null; handle: string | null
+  edited: number | null; retracted: number | null; reply: string | null; service: string | null; handle: string | null
   chatPk: number; ident: string | null; style: number; name: string | null
 }
-type Seen = { v: string; guid: string | null; date: number }
+type Seen = { v: string; guid: string | null; date: number; me: number | null }
 
 const validCursor = (c: unknown): c is number => typeof c === 'number' && Number.isInteger(c) && c > 0
 const MSG_WHERE = `IFNULL(m.item_type, 0) = 0 AND IFNULL(m.associated_message_type, 0) = 0 AND m.guid IS NOT NULL AND c.chat_identifier IS NOT NULL AND c.style IN (${DM}, ${GROUP})`
@@ -271,7 +271,7 @@ export class IMessageLocalBridge implements Bridge {
     const select = `
       SELECT m.ROWID pk, m.guid guid, m.text text, m.attributedBody body, m.date date, m.is_from_me me, m.cache_has_attachments att,
              ${m.has('date_edited') ? 'm.date_edited' : '0'} edited, ${m.has('date_retracted') ? 'm.date_retracted' : '0'} retracted,
-             ${m.has('thread_originator_guid') ? 'm.thread_originator_guid' : 'NULL'} reply,
+             ${m.has('thread_originator_guid') ? 'm.thread_originator_guid' : 'NULL'} reply, ${m.has('service') ? 'm.service' : 'NULL'} service,
              h.id handle, c.ROWID chatPk, c.chat_identifier ident, c.style style, c.display_name name
       FROM message m
       JOIN chat_message_join j ON j.message_id = m.ROWID
@@ -394,6 +394,7 @@ export class IMessageLocalBridge implements Bridge {
       network: 'imessage',
       chat: { id: imId(ident), kind: group ? 'group' : 'dm', title, members },
       id: imId(r.guid),
+      ...(r.service === 'iMessage' ? {} : { ownId: true }), // each phone numbers its texts itself
       from: sender ? sender.id : '',
       fromMe: !!r.me,
       ...(sender ? { sender } : {}),
@@ -592,7 +593,7 @@ export class IMessageLocalBridge implements Bridge {
       for (const m of messages) this.known.delete(m.chat.id)
       if (messages.length && !this.deliver({ network: 'imessage', messages })) { this.holdBack(); break }
       n += messages.length
-      for (const r of rows) this.seen?.set(r.pk, { v: `${r.edited || 0}|${r.retracted || 0}`, guid: r.guid, date: r.date })
+      for (const r of rows) this.seen?.set(r.pk, { v: `${r.edited || 0}|${r.retracted || 0}`, guid: r.guid, date: r.date, me: r.me })
       cursor = rows.length < 500 ? Math.max(cursor, top, ...rows.map((r) => r.pk)) : rows[rows.length - 1].pk
       this.saveState({ cursor })
       if (rows.length < 500) break
@@ -611,26 +612,26 @@ export class IMessageLocalBridge implements Bridge {
     // A row a minute inside the window that is gone was deleted, not just grown too old to watch.
     const inside = Number(since) + (shape.ns ? 60e9 : 60)
     const rows = db.query(
-      `SELECT m.ROWID pk, m.guid guid, ${shape.select.includes('m.date_edited') ? 'm.date_edited' : '0'} edited, ${shape.select.includes('m.date_retracted') ? 'm.date_retracted' : '0'} retracted, m.date date
+      `SELECT m.ROWID pk, m.guid guid, ${shape.select.includes('m.date_edited') ? 'm.date_edited' : '0'} edited, ${shape.select.includes('m.date_retracted') ? 'm.date_retracted' : '0'} retracted, m.date date, m.is_from_me me
        FROM message m JOIN chat_message_join j ON j.message_id = m.ROWID WHERE m.date >= ${since} AND m.ROWID <= ?`,
-    ).all(this.state.cursor!) as { pk: number; guid: string | null; edited: number | null; retracted: number | null; date: number }[]
+    ).all(this.state.cursor!) as { pk: number; guid: string | null; edited: number | null; retracted: number | null; date: number; me: number | null }[]
     const next = new Map<number, Seen>()
     const changed: number[] = []
     for (const r of rows) {
       const v = `${r.edited || 0}|${r.retracted || 0}`
-      next.set(r.pk, { v, guid: r.guid, date: r.date })
+      next.set(r.pk, { v, guid: r.guid, date: r.date, me: r.me })
       const prev = this.seen?.get(r.pk)
       if (this.seen && prev && prev.v !== v) changed.push(r.pk)
     }
-    const removed: string[] = []
-    if (this.seen) for (const [pk, s] of this.seen) if (!next.has(pk) && s.guid && s.date >= inside) removed.push(imId(s.guid))
+    const removed: NonNullable<BridgeBatch['removed']> = []
+    if (this.seen) for (const [pk, s] of this.seen) if (!next.has(pk) && s.guid && s.date >= inside) removed.push({ id: imId(s.guid), mine: !!s.me })
     const updates: BridgedMessage[] = []
     for (let i = 0; i < changed.length; i += 400) {
       const part = changed.slice(i, i + 400)
       for (const r of db.query(`${shape.select} WHERE m.ROWID IN (${part.map(() => '?').join(',')}) AND ${MSG_WHERE}`).all(...part) as Row[]) {
         const m = this.toBridged(db, r, true)
         if (m) updates.push(m)
-        else if (r.guid && this.carried(r.ident, r.style)) removed.push(imId(r.guid))
+        else if (r.guid && this.carried(r.ident, r.style)) removed.push({ id: imId(r.guid), mine: !!r.me })
       }
     }
     if ((updates.length || removed.length) && !this.deliver({ network: 'imessage', messages: [], history: true, updates, removed })) return this.holdBack()

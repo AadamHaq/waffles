@@ -23,6 +23,14 @@ test('approve carries the proposal as the panel has it; other calls are untouche
   expect(withShown(state, 'approve', { id: 'gone' })).toEqual({ id: 'gone' })
 })
 
+test('a card open for so long that its key ran out says so, and never what is meant for an AI', async () => {
+  const { keyRefused } = await import('../src/adapters.js')
+  const { askFirst, inviteNeeds, needsPerson, panelOnly } = await import('../../node/src/panel.ts')
+  for (const text of [askFirst('The link stops working for good.'), askFirst('They are not let in.', 'no'), needsPerson('Approving'), panelOnly('approve'), panelOnly('sync'),
+    ...[{ for: 'group' }, { email: 'a@example.com', tier: 'team' }, { tier: 'close' }].map((p) => inviteNeeds(p).message)]) expect([text, keyRefused(text)]).toEqual([text, true])
+  for (const text of ['That invite has stopped working.', '', undefined]) expect(keyRefused(text)).toBe(false)
+})
+
 // A person must never be shown made-up chats as theirs: the panel people get
 // has no demo to show.
 test('a framed panel is the MCP app; a page with no backend gets none', async () => {

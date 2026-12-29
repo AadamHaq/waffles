@@ -385,7 +385,10 @@ describe('through the node', () => {
   })
 
   test('switching email off removes it from this Mac', async () => {
+    const [mail] = (await rpc('inbox', { network: 'email' })).chats
+    node.store.set('invite_in:a1B2c3D4e5F6', JSON.stringify([mail.chat, 'wa:447700900104@s.whatsapp.net'])) // an invite link that went out in it (requests.ts)
     await rpc('bridge', { op: 'unlink', network: 'email' })
+    expect(node.store.get('invite_in:a1B2c3D4e5F6')).toBe('["wa:447700900104@s.whatsapp.net"]')
     expect((await rpc('inbox', { network: 'email', archived: true })).chats).toEqual([])
     expect((await rpc('bridge', { op: 'status', network: 'email' })).here).toEqual({ chats: 0, messages: 0 })
     expect(await rpc('user', { id: 'em:ana@friends.example' })).toBeNull()

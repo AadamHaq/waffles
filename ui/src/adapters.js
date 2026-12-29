@@ -64,6 +64,8 @@ export function withShown(state, method, p = {}) {
 // (window.__WAFFLES_PANEL__) and renewed in app-only tools' result _meta.
 // It goes with every tool call the panel makes; the model never sees it.
 export const PANEL_META = 'waffles/panel'
+// What an AI is told when it tries what is the person's (node/src/panel.ts): said to us, our key is no good any more.
+export const keyRefused = (text) => /only the person can do|belongs to the Waffles panel|Ask the user first, in this conversation/.test(text || '')
 export function panelKeeper(first = typeof window !== 'undefined' ? window.__WAFFLES_PANEL__ : undefined) {
   let key = typeof first === 'string' ? first : undefined
   return {
@@ -182,13 +184,15 @@ export async function connectMcp({ timeout = 15000, onWaiting } = {}) {
 
   const panel = panelKeeper()
   async function call(method, p = {}) {
-    const tool = { send: 'send_own', send_file: 'send_file_own', fetch_file: 'file_data' }[method] || method
+    const tool = { send: 'send_own', send_file: 'send_file_own', fetch_file: 'file_data', answer: 'requests', cancel_invite: 'invite' }[method] || method
+    if (method === 'cancel_invite') p = { take_back: p.code }
+    if (method === 'account') { const { op = 'read', ...rest } = p; p = { action: op, ...rest } }
     p = panel.args(withShown(store.state, method, p))
     const r = await app.callServerTool({ name: `waffles_${tool}`, arguments: p })
     panel.take(r)
     const text = r?.content?.find?.((c) => c.type === 'text')?.text
     // Our key was refused (very old, or this host stripped the fresh ones): only reopening hands us a new one.
-    if (r?.isError && /only the person can do|belongs to the Waffles panel/.test(text || '')) unwrap({ error: { code: 'panel_stale', message: 'This Waffles panel needs a fresh start: close it and open Waffles again.' } })
+    if (r?.isError && keyRefused(text)) unwrap({ error: { code: 'panel_stale', message: 'This Waffles panel needs a fresh start: close it and open Waffles again.' } })
     if (r?.isError) unwrap({ error: { message: text || 'Something went wrong', ...(r.structuredContent?.error && typeof r.structuredContent.error === 'object' ? r.structuredContent.error : {}) } })
     let v = r?.structuredContent
     if (v === undefined && text) { try { v = JSON.parse(text) } catch { v = { value: text } } }

@@ -11,7 +11,10 @@
 // the window for a moment first (never more than ~1.5 s), and so does one
 // that renames the app; a quiet one (window closed) just swaps.
 //
-// We look a minute after launch and every six hours. A newer build is
+// We look a minute after launch and every six hours, but not again on a day
+// that already brought an update: releases can come several times a day, and
+// people get at most one of them by itself. Check for Updates always looks.
+// A newer build is
 // downloaded to a temporary folder and checked three ways before anything
 // is touched: the size and SHA-256 from the manifest, that it is Waffles
 // (same bundle id, sealed and intact), and that it was signed by whoever
@@ -71,6 +74,7 @@ final class Updater {
 
   func check(userAsked: Bool = false, installWhenReady now: Bool = false, server: String? = nil) {
     if now { installWhenReady = true }
+    if !userAsked, let last = UpdateNote.last, Calendar.current.isDateInToday(last.at) { return } // one a day
     switch phase {
     case .checking, .downloading: return
     case .ready: if userAsked { install() }; return

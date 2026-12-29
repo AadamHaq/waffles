@@ -167,7 +167,12 @@ describe('the local API (any program on this computer has the token)', () => {
   test('an invite above the default tier needs the person; at it or below it does not', async () => {
     expect((await local('invite', { tier: 'close' })).error?.code).toBe('needs_person')
     expect((await local('invite', { tier: 'team' })).result?.url).toBeTruthy()
-    expect((await local('invite', { for: 'group' })).result?.relationship).toStartWith('Group')
+    // What connects people without the person passing it on takes their word, and a wider link than usual is theirs to make.
+    expect((await local('invite', { for: 'group' })).error).toMatchObject({ code: 'needs_confirm', message: expect.stringContaining('up to 100 people, as Group: Your AIs') })
+    expect((await local('invite', { for: 'group', confirm: true })).result?.relationship).toStartWith('Group')
+    expect((await local('invite', { for: 'group', max_uses: 200, confirm: true })).error?.code).toBe('needs_person')
+    expect((await local('invite', { for: 'group', max_uses: 200 }, await panelKey())).result?.url).toBeTruthy()
+    expect((await local('invite', { tier: 'team', email: 'new@example.com' })).error?.code).toBe('needs_confirm')
     // No level: nothing is assumed, and the agent is told to ask.
     const none = await local('invite', {})
     expect(none.error).toMatchObject({ code: 'choose_level', message: expect.stringContaining('Ask the user how they know this person') })

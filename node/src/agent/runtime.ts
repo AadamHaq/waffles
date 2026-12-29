@@ -45,6 +45,7 @@ export type NodeSurface = {
   me: () => string | undefined
   tierOf: (userId: string) => Tier
   dmWith: (userId: string) => Promise<Json> // the Waffles DM with a contact (made if need be)
+  contactIn: (chatId: string) => string | undefined // the contact a chat in another app is with
   agentSend: (chat: Json, text: string, o: { intent: Intent; replyTo?: string }) => Promise<Json> // the agent stream, through the tier gate
   propose: (chat: Json, p: { label: string; detail?: string; action: string; payload: Json; msgId?: string }) => Json
   putAssist: (a: Json) => Json
@@ -150,21 +151,13 @@ export function createRuntime(n: NodeSurface, o: RuntimeOpts) {
   const others = (chat: Json) => (chat.members || []).filter((m: string) => m !== me())
   const chatTier = (chat: Json): Tier => lowestTier(others(chat).map((u: string) => n.tierOf(u)))
 
-  // The Waffles contact behind a WhatsApp DM, if their number was verified or matches.
+  // The Waffles contact behind a WhatsApp DM: linked (./links.ts), or signed in with that very number.
   function contactForBridged(chat: Json): string | null {
     if (chat.kind !== 'dm' || chat.transport !== 'whatsapp') return null
-    const waId = others(chat)[0]
-    if (!waId) return null
-    const jid = String(waId).replace(/^wa:/, '')
-    const digits = jid.split('@')[0]
-    for (const u of n.store.users()) {
-      if (u.bridge || u.id === me()) continue
-      const linked = n.store.get(`wa_person:${u.id}`)
-      if (linked && (linked === jid || linked === waId)) return u.id
-      const h = String(u.handle || '').replace(/\D/g, '')
-      if (h.length >= 8 && h === digits) return u.id
-    }
-    return null
+    const linked = n.contactIn(chat.id)
+    if (linked) return linked
+    const digits = String(others(chat)[0] || '').replace(/^wa:/, '').split('@')[0]
+    return n.store.users().find((u) => { const h = String(u.handle || '').replace(/\D/g, ''); return !u.bridge && u.id !== me() && h.length >= 8 && h === digits })?.id ?? null
   }
 
   // ── What a turn may be shown ──────────────────────────────────────────

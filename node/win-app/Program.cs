@@ -300,18 +300,22 @@ namespace Waffles {
     }
 
     // The page may still be loading: ask until it is there, for ten seconds.
-    public async Task PlayYear() {
+    async Task InPage(string js) {
       for (int i = 0; i < 40 && !IsDisposed; i++) {
-        if (web.CoreWebView2 != null && await web.CoreWebView2.ExecuteScriptAsync("window.wafflesWrapped ? (window.wafflesWrapped(), true) : false") == "true") return;
+        if (web.CoreWebView2 != null && await web.CoreWebView2.ExecuteScriptAsync(js) == "true") return;
         await Task.Delay(250);
       }
     }
+    public Task PlayYear() => InPage("window.wafflesWrapped ? (window.wafflesWrapped(), true) : false");
+    // The bell: who is waiting for an answer (ui/src/requests.js).
+    public Task ShowRequests() => InPage("window.wafflesRequests ? window.wafflesRequests() : false");
   }
 
   // Updates (what the Mac's Updater.swift does, for Windows). The server publishes
   // /dl/waffles-windows.json: { version, notes?, setup: { file, sha256 }, … }. The setup that
   // installed us wrote installed.json with its own SHA-256; a different one on the server is a
-  // newer build. We look a minute after launch and every six hours, download the setup to
+  // newer build. We look a minute after launch and every six hours (but not again on a day that
+  // already brought an update: people get at most one a day by itself), download the setup to
   // %TEMP%, check its SHA-256 against the manifest, and run it with /quiet: it stops this app
   // and the node, swaps the files and starts the app again. With "Update automatically" on (the
   // default) that happens while the window is closed, or within seconds of closing it (App.Refresh),
@@ -345,11 +349,19 @@ namespace Waffles {
       try { foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(File.ReadAllText(Path.Combine(Config.Home, "server-reach.json")), "https://[^\"]+")) return m.Value.TrimEnd('/'); } catch { }
       return "https://waffles.to";
     }
+    // Did the build that is installed come as an update today? One that never got in doesn't count.
+    static bool UpdatedToday(Dictionary<string, object> inst) {
+      try {
+        var note = new JavaScriptSerializer().DeserializeObject(File.ReadAllText(Path.Combine(Config.Home, "update-note.json"))) as Dictionary<string, object>;
+        return Convert.ToInt64(note["build"]) == Convert.ToInt64(inst["build"]) && DateTime.Parse((string)note["at"], System.Globalization.CultureInfo.InvariantCulture).Date == DateTime.Today;
+      } catch { return false; }
+    }
     public async Task Check(bool byHand) {
       if (State == Phase.Checking || State == Phase.Downloading) return;
       var inst = Installed();
       // Installed by install.ps1 (no installed.json): only a check by hand moves it to the setup's way.
       if (inst == null && !byHand) return;
+      if (!byHand && UpdatedToday(inst)) return;
       State = Phase.Checking; Changed();
       try {
         var server = Server();
@@ -508,7 +520,7 @@ namespace Waffles {
       tray.DoubleClick += (s, e) => OpenWindow();
       // The drawing over the chat apps (WinOverlay.cs): off unless overlay.json turns it on.
       try { WinOverlay.Start(api); } catch { }
-      tray.BalloonTipClicked += (s, e) => { if (NotePending()) ShowNote(); else OpenWindow(); };
+      tray.BalloonTipClicked += (s, e) => { if (askedFor) ShowRequests(); else if (NotePending()) ShowNote(); else OpenWindow(); };
       tray.Visible = true;
       if (!first) SetupState.Capture("windows_app_started");
       node.Start(SomeoneElsesNode);
@@ -550,9 +562,29 @@ namespace Waffles {
       try { status = await api.RpcAsync(h.Base, "status") as Dictionary<string, object>; } catch { status = null; }
       try { whatsapp = await api.RpcAsync(h.Base, "bridge", new { op = "status", network = "whatsapp" }) as Dictionary<string, object>; } catch { whatsapp = null; }
       tray.Text = h.Connected ? "Waffles: connected" : "Waffles";
+      TellRequest();
       PromoteTrayIconOnce();
       TellPage();
       if (!first && h.SignedIn && window?.Visible == true && !window.InSetup && SetupState.Offer) ShowSetup();
+    }
+
+    // Someone is waiting for the person's answer (node `requests`): a notification, once for each, unless
+    // the window is in front. A press opens the bell.
+    bool askedFor;
+    int Waiting => Get<Dictionary<string, object>>(status, "requests") is Dictionary<string, object> r && r.TryGetValue("count", out var n) ? Convert.ToInt32(n) : 0;
+    void TellRequest() {
+      var x = Get<Dictionary<string, object>>(Get<Dictionary<string, object>>(status, "requests"), "latest");
+      var id = Get<string>(x, "id");
+      var told = Path.Combine(Config.Home, "told-request");
+      try { if (id == null || (File.Exists(told) && File.ReadAllText(told) == id)) return; File.WriteAllText(told, id); } catch { return; }
+      if (window != null && !window.IsDisposed && window.Visible && Form.ActiveForm == window) return;
+      askedFor = true;
+      tray.ShowBalloonTip(10000, Get<string>(x, "title") ?? "Someone is waiting for your answer", string.IsNullOrEmpty(Get<string>(x, "detail")) ? " " : Get<string>(x, "detail"), ToolTipIcon.None); // empty text throws
+    }
+    async void ShowRequests() {
+      askedFor = false;
+      await OpenWindowAsync();
+      if (window != null && !window.IsDisposed) await window.ShowRequests();
     }
 
     static T Get<T>(Dictionary<string, object> d, string k) where T : class => d != null && d.TryGetValue(k, out var v) ? v as T : null;
@@ -610,6 +642,7 @@ namespace Waffles {
       if (WhatsAppLine() is string wl) info.Add(wl);
       info.AddRange(OtherSourceLines());
       foreach (var l in info) Add(menu, l);
+      if (Waiting > 0) Add(menu, $"{Waiting} waiting for your answer…", ShowRequests);
       menu.Items.Add(new ToolStripSeparator());
       if (NotePending()) Add(menu, "Updated: see what changed", ShowNote);
       if (updater.State == Updater.Phase.Ready) Add(menu, $"Restart to update to Waffles {updater.Version} ({updater.Build})", updater.Apply);

@@ -13,7 +13,8 @@
 # One copy per WAFFLES_HOME: opening it again shows the first one's window.
 #
 # Updates: the node binary and this app update from the server's waffles-linux.json (the
-# SHA-256 of each file), checked a minute after launch and every six hours, like the Mac app.
+# SHA-256 of each file), checked a minute after launch and every six hours, like the Mac app. Not again on a
+# day that already brought an update: people get at most one a day by itself.
 import gi, hashlib, json, os, platform, signal, socket, subprocess, sys, threading, time, urllib.request
 
 gi.require_version('Gtk', '3.0')
@@ -124,6 +125,11 @@ def auto_update():
     return s.get('autoUpdate', True) is not False
 
 
+def updated_today():
+    at = (read('update-note.json', {}) or {}).get('at')
+    return isinstance(at, (int, float)) and time.localtime(at)[:3] == time.localtime()[:3]
+
+
 def fetch(path, timeout):
     # Named: Cloudflare, in front of the server, refuses Python's default user agent.
     req = urllib.request.Request(server() + path, headers={'User-Agent': 'Waffles-Linux'})
@@ -139,7 +145,7 @@ class Updater:
         self.changed = changed
 
     def check(self, by_hand=False):
-        if self.state in ('checking', 'downloading'):
+        if self.state in ('checking', 'downloading') or (not by_hand and updated_today()):
             return
         threading.Thread(target=self._check, args=(by_hand,), daemon=True).start()
 
@@ -181,7 +187,7 @@ class Updater:
             if not changed:
                 return self._set('up-to-date')
             with open(NOTE, 'w') as f:
-                json.dump({'version': self.version, 'notes': self.notes, 'pending': True}, f)
+                json.dump({'version': self.version, 'notes': self.notes, 'pending': True, 'at': time.time()}, f)
             systemctl('restart', UNIT)
             self._set('updated')
             GLib.idle_add(restart_self)
@@ -231,6 +237,7 @@ class App:
         wa = rpc(h['base'], 'bridge', {'op': 'status', 'network': 'whatsapp'}) if h else None
         self.last, self.status, self.whatsapp = h, st, wa
         GLib.idle_add(self.rebuild)
+        GLib.idle_add(self.tell)
         GLib.idle_add(self.keep_page)
 
     def refresh(self):
@@ -289,6 +296,9 @@ class App:
         add(self.menu, self.status_line())
         for l in self.source_lines():
             add(self.menu, l)
+        n = ((self.status or {}).get('requests') or {}).get('count') or 0
+        if n:
+            add(self.menu, '1 waiting for your answer…' if n == 1 else f'{n} waiting for your answer…', self.show_requests)
         self.menu.append(Gtk.SeparatorMenuItem())
         if (read('update-note.json', {}) or {}).get('pending'):
             add(self.menu, 'Updated: see what changed', self.show_note)
@@ -436,9 +446,9 @@ class App:
     def open_outside(self, uri):
         subprocess.Popen(['xdg-open', uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def show_year(self):
-        # The year on WhatsApp plays in our own window (ui/src/wrapped.js). The page may
-        # still be loading: ask until it is there, for ten seconds.
+    def in_page(self, js, title):
+        # Something in our own window's page. It may still be loading: ask until it is there, for ten seconds.
+        # The page's title says that it was done (`js` is 0 until the page has it).
         self.open_window()
         if self.web is None:
             return  # no WebKit here: the page is in the browser
@@ -446,9 +456,45 @@ class App:
 
         def ask():
             left[0] -= 1
-            self.web.run_javascript('window.wafflesWrapped ? (document.querySelector(".wrapped") || window.wafflesWrapped(), document.title = "Waffles year") : 0', None, None)
-            return left[0] > 0 and self.web.get_title() != 'Waffles year'
+            self.web.run_javascript(f'{js} ? (document.title = "{title}") : 0', None, None)
+            return left[0] > 0 and self.web.get_title() != title
         GLib.timeout_add(250, ask)
+
+    def show_year(self):  # ui/src/wrapped.js
+        self.in_page('window.wafflesWrapped && (document.querySelector(".wrapped") || window.wafflesWrapped(), 1)', 'Waffles year')
+
+    def show_requests(self):  # the bell, ui/src/requests.js
+        if self.web is not None:
+            self.web.run_javascript('document.title = "Waffles"', None, None)  # it can be asked for again
+        self.in_page('window.wafflesRequests && window.wafflesRequests()', 'Waffles requests')
+
+    # Someone is waiting for an answer: a notification, once for each, unless the window is in front.
+    # A press opens the bell. The words can hold what a stranger calls themselves: never markup.
+    def tell(self):
+        x = ((self.status or {}).get('requests') or {}).get('latest') or {}
+        s = read('app-settings.json', {}) or {}
+        if not x.get('id') or x['id'] == s.get('told'):
+            return False
+        s['told'] = x['id']
+        with open(SETTINGS, 'w') as f:
+            json.dump(s, f)
+        if self.window is not None and self.window.is_active():
+            return False
+        try:
+            from gi.repository import Gio
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            to = ('org.freedesktop.Notifications', '/org/freedesktop/Notifications', 'org.freedesktop.Notifications')
+            if not hasattr(self, 'told_ids'):
+                self.told_ids = set()
+                bus.signal_subscribe(to[0], to[2], 'ActionInvoked', to[1], None, Gio.DBusSignalFlags.NONE,
+                                     lambda *a: self.show_requests() if a[5].unpack()[0] in self.told_ids else None)
+            can = bus.call_sync(*to, 'GetCapabilities', None, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0]
+            body = GLib.markup_escape_text(x.get('detail') or '') if 'body-markup' in can else x.get('detail') or ''
+            args = GLib.Variant('(susssasa{sv}i)', ('Waffles', 0, ICON, x.get('title') or 'Someone is waiting for your answer', body, ['default', 'Answer'], {'desktop-entry': GLib.Variant('s', 'waffles')}, -1))
+            self.told_ids.add(bus.call_sync(*to, 'Notify', args, None, Gio.DBusCallFlags.NONE, 2000, None).unpack()[0])
+        except GLib.Error:
+            pass  # no notifications on this desktop: the menu and the bell have it
+        return False
 
     def toggle_agent(self):
         h = self.last

@@ -90,8 +90,8 @@ beforeAll(async () => {
   for (const [me, them, theirWa] of [[matt, SAM, SAM_WA], [sam, MATT, MATT_WA]] as const) {
     await me.node.call('contacts', {})
     await me.node.call('set_tier', { user: them.id, tier: 'close' })
-    // They verified their number on Waffles (the flywheel): the WhatsApp chat is them.
-    me.node.store.set(`wa_person:${them.id}`, theirWa)
+    // The WhatsApp chat is with them.
+    me.node.store.set(`chat_of:${them.id}:whatsapp`, `wa:${theirWa}`)
     await me.node.call('agent', { op: 'set', quiet: 'off', turnsPerDay: 50, usdPerDay: 5 })
     await me.node.call('agent', { op: 'on' })
     await me.node.call('bridge', { op: 'link', network: 'whatsapp' })

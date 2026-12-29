@@ -19,7 +19,7 @@
 // the local API on its in-memory panel key.
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { DEFAULT_TIER, TIERS } from './policy'
+import { DEFAULT_TIER, TIERS, TIER_PEOPLE, isTier } from './policy'
 
 export const PANEL_META = 'waffles/panel'
 // How long a key works for the person's actions, and how long one can still be
@@ -66,6 +66,22 @@ const rank = (t: string) => TIERS.indexOf(t as any)
 export const inviteTierTooHigh = (tier: unknown) => typeof tier === 'string' && rank(tier) >= 0 && rank(tier) < rank(DEFAULT_TIER)
 export const inviteTierRefusal = (tier: string) =>
   needsPerson(`Making an invite at the "${tier}" tier (above "${DEFAULT_TIER}")`).replace('retrying won\'t work.', `retrying won't work. You can make the link at "${DEFAULT_TIER}" or lower, and the person can raise the tier later in the panel.`)
+
+// What an agent has to have the person's word for: they said so, in this conversation.
+export const askFirst = (what: string, say: 'yes' | 'no' = 'yes') => `Ask the user first, in this conversation, and pass confirm: true only if they say ${say}. ${what}`
+// An agent's invite that connects people without the person passing it on (asked by email, or a link for everyone in
+// a group) needs that. A link for one person lets nobody in by itself, so making one doesn't.
+const GROUP_LINK = { uses: 100, days: 30 }
+export function inviteNeeds(p: Record<string, any>): { code: 'needs_person' | 'needs_confirm'; message: string } | null {
+  if (inviteTierTooHigh(p.tier)) return { code: 'needs_person', message: inviteTierRefusal(String(p.tier)) }
+  const group = (p.for ?? p.kind) === 'group'
+  if (group && (Number(p.max_uses ?? p.maxUses) > GROUP_LINK.uses || Number(p.days) > GROUP_LINK.days)) return { code: 'needs_person', message: needsPerson(`A group link for more than ${GROUP_LINK.uses} people or ${GROUP_LINK.days} days`) }
+  if (p.confirm === true) return null
+  if (group) return { code: 'needs_confirm', message: askFirst(`Whoever opens a group link is connected with them at once, up to ${GROUP_LINK.uses} people, as Group: ${TIER_PEOPLE.group.shares}`) }
+  // Without a level the invite is refused anyway, saying to ask for one.
+  if (p.email && isTier(p.tier)) return { code: 'needs_confirm', message: askFirst(`${String(p.email).trim()} is asked to connect with them, as ${TIER_PEOPLE[p.tier].name}. Once they accept: ${TIER_PEOPLE[p.tier].shares}`) }
+  return null
+}
 
 // The proposal as the person saw it, in one canonical form: approval sends
 // only if what is stored now is exactly what was shown.

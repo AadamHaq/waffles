@@ -13,6 +13,9 @@ import { photoIn, photoLoader } from './photos.js'
 import { chatsPicker } from './chats-picker.js'
 import { connectDesktop, settingsHTML, updateBarHTML } from './desktop.js'
 import { mountWrapped } from './wrapped.js'
+import { accountHTML } from './account.js'
+import { askHTML, askLine, cardAsksHTML, goLabel, inviteHTML, requestsHTML, waitingCount } from './requests.js'
+import { careful } from './careful.js'
 
 const params = new URLSearchParams(location.search)
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
@@ -50,6 +53,9 @@ export function mount(root, conn) {
     notice: null,
     firstPaint: true,
     digest: { items: [], open: false }, // what the always-on agent picked up (node `digest`)
+    answering: new Set(), // requests on their way to the node
+    doubt: null, // the question whether a chat is with the contact it counts as ("Not them?")
+    apart: null, // the last chat said not to be with a contact, to take that back: { id, chat, user, was, now }
     variant: readVariants(), // see VARIANTS
     cueOpen: new Set(), // quiet cues the person opened
   }
@@ -183,6 +189,7 @@ export function mount(root, conn) {
   function chatAv(c, size = 36) {
     if (c.kind === 'group') {
       const [a, b] = c.members.filter((id) => id !== ME()).map((id) => S.users[id])
+      if (!a) return av({ name: c.title }, size) // a new group, with nobody in it yet
       return `<span class="av-pair" style="--s:${size}px">${av(a, Math.round(size * 0.68))}${av(b, Math.round(size * 0.68))}</span>`
     }
     return av(other(c), size)
@@ -225,16 +232,10 @@ export function mount(root, conn) {
   function personRow(u, sub = 'Start a chat') {
     return `<button class="li person" data-dm="${esc(u.id)}">${av(u, 40)}<span class="li-main"><span class="li-top"><b class="li-n">${esc(u.name || u.email || 'Someone')}</b></span><span class="li-sub"><span class="li-pv">${esc(sub)}</span></span></span><span class="li-go">${I.chev}</span></button>`
   }
-  // Seed from the chats people already have: the invite, ready to send on WhatsApp.
-  const waLink = (url) => `https://wa.me/?text=${encodeURIComponent(`Join me on Waffles, so our AIs can talk too: ${url}`)}`
-  function inviteHTML() {
-    const v = ui.invite
-    if (!v) return `<button class="btn-ghost invite-btn" data-invite="1">${I.link}<span>Invite someone to Waffles</span></button>`
-    if (v.phase === 'choose') return `<div class="invite-box"><span class="dim">How do you know them? This is what your AIs will share, both ways.</span><div class="pc-tiers">${TIER_COPY.map(([t, name, , line, who]) => `<button class="pc-t" data-invite-tier="${t}"><b>${name}</b><small>${who}. ${line}</small></button>`).join('')}</div></div>`
-    if (v.phase === 'loading') return `<p class="invite-box dim">Making a link<span class="ell"><i></i><i></i><i></i></span></p>`
-    if (v.phase === 'ready') return `<div class="invite-box"><span class="dim">Send them this link. You’ll be on each other’s list as <b>${esc((TIER_COPY.find(([t]) => t === v.tier) || [])[1] || 'Team')}</b>, and they’ll see that before they accept.</span><span class="invite-url"><code>${esc(v.url)}</code><button class="btn-dark" data-copy="${esc(v.url)}">Copy</button></span><button class="btn-dark wa-btn" data-url="${esc(waLink(v.url))}">Send on WhatsApp</button></div>`
-    return `<p class="invite-box dim">Run <code>waffles invite team</code> (or close, group, acquaintance) in Terminal to get a link to send someone.</p>`
-  }
+  const inviteButton = () => `<button class="btn-ghost invite-btn" data-invite="1">${I.link}<span>Invite someone to Waffles</span></button>`
+  // Who is waiting for a yes (requests.js); the bell counts them.
+  const asks = () => S.requests?.items || []
+  const askOpts = () => ({ av, busy: ui.answering })
   // The always-on agent's digest: one quiet line above the chats, opened on a tap. Never a notification.
   let digestAt = 0
   let digestLater = 0
@@ -306,9 +307,11 @@ export function mount(root, conn) {
   // The same in the inline card as in the panel, so a new account sees it at once.
   function welcomeHTML(max = Infinity) {
     const ppl = people()
+    // Someone new, asked by a friend: that comes first, not behind a bell.
+    const waiting = asks().length ? `<ul class="asks asks-first">${asks().slice(0, max).map((x) => askHTML(x, { av, busy: ui.answering.has(x.id) })).join('')}</ul>` : ''
     return ppl.length
-      ? `<div class="welcome"><p class="wl-t">No chats <em>yet</em></p><p class="wl-s">Say hi to someone you know on Waffles.</p></div>${ppl.slice(0, max).map((u) => personRow(u)).join('')}<div class="wl-inv">${inviteHTML()}</div>`
-      : `<div class="welcome"><p class="wl-t">No chats <em>yet</em></p><p class="wl-s">Nobody you know is on Waffles yet. ${ui.canBridge ? 'Invite someone, or bring in your WhatsApp or Slack chats with +.' : 'Invite someone to start.'}</p></div><div class="wl-inv">${inviteHTML()}</div>`
+      ? `${waiting}<div class="welcome"><p class="wl-t">No chats <em>yet</em></p><p class="wl-s">Say hi to someone you know on Waffles.</p></div>${ppl.slice(0, max).map((u) => personRow(u)).join('')}<div class="wl-inv">${inviteButton()}</div>`
+      : `${waiting}<div class="welcome"><p class="wl-t">No chats <em>yet</em></p><p class="wl-s">Nobody you know is on Waffles yet. ${ui.canBridge ? 'Invite someone, or bring in your WhatsApp or Slack chats with +.' : 'Invite someone to start.'}</p></div><div class="wl-inv">${inviteButton()}</div>`
   }
 
   // ───────────── header ─────────────
@@ -318,7 +321,7 @@ export function mount(root, conn) {
       const o = other(c)
       return `<span class="on-net net-ink-${esc(n)}">on ${esc(netName(n))}</span>${o?.handle && c.kind === 'dm' ? `<span class="dim"> · ${esc(o.handle)}</span>` : ''}`
     }
-    if (c.kind === 'group') return `${c.members.length} people`
+    if (c.kind === 'group') return c.members.length > 1 ? `${c.members.length} people` : 'Only you so far'
     const o = other(c)
     if (!o) return ''
     const on = o.status === 'online'
@@ -546,12 +549,21 @@ export function mount(root, conn) {
     const n = net(c)
     // People keep talking where they already do. What Waffles adds is their
     // agents talking, and that needs the other side on Waffles too.
-    const first = String(title(c) || '').split(' ')[0]
-    const nudge = c.kind === 'group' ? 'Get this group on Waffles so your agents can talk to each other.'
-      : `Get ${first || 'them'} on Waffles so your agents can talk to each other.`
     // Chats from other apps are read-only copies: reply in that app.
     const readOnly = !!n
-    $('.bridge-line').innerHTML = n ? `<span class="net-ink-${esc(n)}">${netGlyph(n, 13)}</span><span>${esc((readOnly ? `Reply in ${netName(n)}. ` : '') + nudge)}</span>` : ''
+    const known = n && S.users[S.links?.[c.id]] // this chat is with someone on Waffles
+    // The question about whoever is in this chat, or whether it is with the contact it counts as: a no takes that back.
+    const about = n && (asks().find((x) => x.yes && x.chat?.id === c.id) || (known && ui.doubt?.chat.id === c.id && ui.doubt.user.id === known.id && ui.doubt))
+    const waits = n && asks().some((x) => x.kind === 'waiting' && x.chat?.id === c.id) // their invite, taken, and not answered yet
+    const went = n && !known && (S.requests?.sent || []).find((i) => i.chat === c.id && !i.uses)
+    const undo = ui.apart?.chat === c.id ? `This isn't <b>${esc(ui.apart.user.name)}</b>, then. <button class="bl-b" data-ask="${esc(ui.apart.id)}" data-yes="1" ${ui.answering.has(ui.apart.id) ? 'disabled' : ''}>${ui.apart.was ? 'Undo' : 'It is them'}</button> · ` : ''
+    const line = !n || about ? '' : waits ? `They have to confirm that their invite was for you, and then your agents can help here.` : known ? `<b>${esc(known.name)}</b> is on Waffles, so your agents can help here. <button class="bl-b" data-person="${esc(known.id)}">What your AI shares</button> <button class="bl-b" data-doubt="${esc(c.id)}">Not them?</button>`
+      : c.kind === 'group' ? `Your agents can help here once people join you. <button class="bl-b" data-invite-group="${esc(c.id)}">Get a link for this group</button>`
+      : went ? `You sent an invite here on ${esc(new Date(went.at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }))}. Once it's accepted, your agents can help here.`
+      : `Your agents can help here once ${esc(title(c))} is on Waffles. <button class="bl-b" data-invite="${esc(c.id)}">Invite them</button>`
+    $('.ask-here').hidden = !about
+    if (about) paint($('.ask-here'), askLine(about, ui.answering.has(about.id)))
+    $('.bridge-line').innerHTML = n ? `<span class="net-ink-${esc(n)}">${netGlyph(n, 13)}</span><span>Reply in ${esc(netName(n))}. ${about ? '' : undo}${line}</span>` : ''
     $('.bridge-line').hidden = !n
     $('.composer').hidden = readOnly
     const r = ui.replyTo && (S.messages[c.id] || []).find((m) => m.id === ui.replyTo)
@@ -624,25 +636,35 @@ export function mount(root, conn) {
   // The desktop app's update button and settings (desktop.js); nothing anywhere else.
   function renderDesktop() {
     const st = desktop.state
-    $('.l-head [data-menu="settings"]').hidden = !st
     const bar = $('.upd'), html = updateBarHTML(st)
     bar.hidden = !html
     if (bar.innerHTML !== html) bar.innerHTML = html
     if (ui.menu === 'settings') renderMenu()
   }
+  function renderBell() {
+    const n = waitingCount(asks())
+    const b = $('.bell'), badge = $('.bell-n')
+    badge.hidden = !n
+    badge.textContent = n > 9 ? '9+' : String(n || '')
+    b.title = n ? `${n} waiting for you` : 'Waiting for you'
+    b.setAttribute('aria-label', b.title)
+    b.setAttribute('aria-expanded', String(ui.menu === 'requests'))
+  }
   function renderMenu() {
     const el = $('.menu')
     el.hidden = !ui.menu
+    renderBell()
     $('.l-head [data-menu="settings"]').setAttribute('aria-expanded', String(ui.menu === 'settings'))
     if (!ui.menu) return
     if (ui.menu === 'settings') {
-      if (!desktop.state) { ui.menu = false; el.hidden = true; return }
       // Drawn again on every change: keep the keyboard where it was.
       const f = el.contains(document.activeElement) ? document.activeElement.dataset : null
-      el.innerHTML = settingsHTML(desktop.state)
+      const me = S.users[ME()] || {}
+      el.innerHTML = `<button class="mn-row" data-account="1">${av(me, 30)}<span class="mn-b"><b>${esc(me.name || 'Your account')}</b><small>Your account</small></span>${I.chev}</button>${desktop.state ? `<div class="mn-sep"></div>${settingsHTML(desktop.state)}` : ''}`
       if (f) [...el.querySelectorAll('button')].find((b) => (f.desktopSet && b.dataset.desktopSet === f.desktopSet) || (f.desktop && b.dataset.desktop === f.desktop))?.focus()
       return
     }
+    if (ui.menu === 'requests') { paint(el, requestsHTML(S.requests, askOpts())); return }
     const wa = bridgeStatus('whatsapp')
     const sl = bridgeStatus('slack')
     // Linux has no WhatsApp app, and its node says so (not_set_up): no row, rather than one that can't work.
@@ -660,9 +682,23 @@ export function mount(root, conn) {
     const ppl = people()
     el.innerHTML = `${providers}
       ${ppl.length ? `<div class="mn-k${ui.canBridge ? ' mn-sep' : ''}">Message someone</div><div class="mn-people">${ppl.map((u) => `<button class="mn-row" data-dm="${esc(u.id)}">${av(u, 30)}<span class="mn-b"><b>${esc(u.name || u.email || 'Someone')}</b><small>Start a chat</small></span>${I.chev}</button>`).join('')}</div>` : ''}
-      <button class="mn-row" data-invite="1"><span class="mn-ic mn-inv">${I.link}</span><span class="mn-b"><b>Invite someone</b><small>Get a link for a friend to join you</small></span>${I.chev}</button>
-      ${ui.invite ? `<div class="mn-invite">${inviteHTML()}</div>` : ''}`
+      <button class="mn-row" data-invite="1"><span class="mn-ic mn-inv">${I.link}</span><span class="mn-b"><b>Invite someone</b><small>By email, or with a link</small></span>${I.chev}</button>`
   }
+  // A card with something half typed in it: redrawn only when it changes, keeping the words and the cursor.
+  // (`painted` is an element of ours, not a note about it: whatever else is drawn there takes it away.)
+  function paint(el, html) {
+    if (el.firstElementChild?.painted === html) return
+    const f = el.contains(document.activeElement) ? document.activeElement : null
+    const kept = [...el.querySelectorAll('input[name]')].map((x) => [x.name, x.value])
+    const at = f?.name ? [f.name, f.selectionStart] : null
+    const press = f && !f.name ? [f.dataset.ask, f.dataset.yes, f.dataset.invTier] : null
+    el.innerHTML = html
+    if (el.firstElementChild) el.firstElementChild.painted = html
+    for (const [name, value] of kept) { const x = el.querySelector(`input[name="${name}"]`); if (x) x.value = value }
+    if (at) { const x = el.querySelector(`input[name="${at[0]}"]`); x?.focus(); try { x?.setSelectionRange(at[1], at[1]) } catch {} }
+    else if (press) [...el.querySelectorAll('button')].find((b) => (press[0] && b.dataset.ask === press[0] && b.dataset.yes === press[1]) || (press[2] && b.dataset.invTier === press[2]))?.focus()
+  }
+  const card = (title, body) => `<div class="lk" role="dialog" aria-label="${esc(title)}"><div class="lk-head"><b>${esc(title)}</b><button class="ib" data-close-link="1" title="Close" aria-label="Close">${I.close}</button></div>${body}</div>`
   function renderLink() {
     const el = $('.linkv')
     const L = ui.link
@@ -675,6 +711,8 @@ export function mount(root, conn) {
     el.hidden = !L
     $('.scrim').classList.toggle('open', !!L || $('.sheet').classList.contains('open'))
     if (!L) { el.innerHTML = ''; return }
+    if (L.invite) return paint(el, card(L.invite.chat ? `Invite ${L.invite.chat.name}` : 'Invite someone', inviteHTML(L.invite, { tiers: TIER_COPY, sent: S.requests?.sent })))
+    if (L.yours) return paint(el, card('Your account', accountHTML(L.yours))) // (`account` is which one a chat app has connected as)
     if (L.person) { el.innerHTML = personHTML(L); return }
     const n = L.network
     const nm = netName(n)
@@ -916,7 +954,9 @@ export function mount(root, conn) {
     const props = S.chats.flatMap((c) => pending(c).map((a) => ({ a, c })))
     const unreadChats = ordered().filter((c) => unread(c) > 0 && !c.archived && !c.muted)
     const total = unreadChats.reduce((n, c) => n + totalOf(c), 0)
-    const bits = [total ? `${total} unread` : 'No unread', props.length ? `${props.length} waiting for you` : ''].filter(Boolean)
+    const questions = asks().filter((x) => x.yes)
+    const waiting = props.length + questions.length
+    const bits = [total ? `${total} unread` : 'No unread', waiting ? `${waiting} waiting for you` : ''].filter(Boolean)
     const shown = unreadChats.slice(0, 4)
     const rest = unreadChats.length - shown.length
     const recent = !unreadChats.length ? ordered().slice(0, 3) : []
@@ -926,8 +966,9 @@ export function mount(root, conn) {
       ${props.map(({ a, c }) => `<div class="cp-prop">
         <button class="cb" data-observe="${esc(a.id)}" title="What ${esc(agentLabel(a.agents?.[0]?.harness))} did">${mark(a.agents?.[0]?.harness, { state: 'ready', size: 24 })}</button>
         <div class="cp-pb"><button class="cp-who" data-chat="${esc(c.id)}">${esc(c.kind === 'group' ? c.title : title(c))}${chip(net(c) || 'waffles')}</button>${proposalHTML(a)}</div></div>`).join('')}
+      ${questions.length && ordered().length ? cardAsksHTML(questions, { av, busy: ui.answering }) : ''}
       ${shown.length ? `<div class="cp-rows">${shown.map((c) => rowHTML(c, { compact: true })).join('')}${rest > 0 ? `<button class="cp-more" data-open-all="1">${rest} more</button>` : ''}</div>` : ''}
-      ${recent.length ? `<p class="cp-k">You’re all caught up</p><div class="cp-rows">${recent.map((c) => rowHTML(c, { compact: true })).join('')}</div>` : ''}
+      ${recent.length ? `<p class="cp-k">${waiting ? 'Your last chats' : 'You’re all caught up'}</p><div class="cp-rows">${recent.map((c) => rowHTML(c, { compact: true })).join('')}</div>` : ''}
       ${!ordered().length && !props.length ? `<div class="cp-welcome">${welcomeHTML(3)}</div>` : ''}`
   }
 
@@ -961,7 +1002,7 @@ export function mount(root, conn) {
       $('.msgs').innerHTML = `<div class="msgs-in"><p class="empty">${S.chats.length ? 'Pick a chat.' : people().length ? 'Pick someone on the left to start a chat.' : 'No chats yet.'}</p></div>`
       if (ui.view === 'chat') ui.view = 'list'
     }
-    renderSheet({ msgs: false }); renderMenu(); renderLink()
+    renderSheet({ msgs: false }); renderMenu(); renderBell(); renderLink()
   }
 
   async function open(id, { expand = true } = {}) {
@@ -1013,10 +1054,12 @@ export function mount(root, conn) {
       if (a.state === 'ready' && params.get('approve') === '1') setTimeout(() => conn.call('approve', { id: a.id }), 1200)
     }
     if (ev.type === 'resync' || ev.type === 'bridge') wrapped?.offer()
+    if (ev.type === 'account' && ui.link?.yours?.data && !ui.link.yours.busy) conn.call('account', { op: 'read' }).then((data) => setAccount({ data }), () => {})
     if (ev.type === 'digest' || ev.type === 'agent') loadDigest(ev.type === 'digest')
     // Agents talking (their messages, a suggestion or a sorted line) is when the digest changes; a panel fed by sync sees no digest event.
     if ((ev.type === 'message' && ev.message.author === 'agent') || ev.type === 'assist') { loadDigest(); clearTimeout(digestLater); digestLater = setTimeout(() => loadDigest(true), 20_000) }
     if (ev.type === 'bridge' && ev.status === 'linked') linkDone(ev.network, ev.account)
+    if (ev.type === 'linked' && ev.user && ui.apart?.chat === ev.chatId && ui.apart.now?.id !== ev.user) ui.apart = null // it is known whose chat that is now (`now`: with that no itself)
     if (ev.type === 'bridge' && ui.link?.phase === 'qr' && ui.link.network === ev.network) {
       const b = S.bridges?.[ev.network] || {}
       if (b.status === 'unlinked') { ui.link = { network: ev.network, phase: 'error', error: b.error?.message || 'Signing in was cancelled.', code: b.error?.code }; renderLink() }
@@ -1137,20 +1180,72 @@ export function mount(root, conn) {
       return open(draft.id)
     }
   }
-  const showInvite = () => { renderList(); renderMenu(); if (layout() === 'compact') renderCompact() }
-  // First how they know each other, then the link.
-  async function makeInvite(tier) {
-    if (!tier) { ui.invite = { phase: 'choose' }; return showInvite() }
-    ui.invite = { phase: 'loading' }
-    showInvite()
+  // ── Inviting someone, and answering whoever is waiting ──
+  // From a chat in another app: for the person in it, whom the link then only works for.
+  async function openInvite(chatId) {
+    const c = chatId && chat(chatId)
+    ui.menu = false
+    if (layout() === 'compact' && (await conn.requestDisplayMode('fullscreen')) !== 'fullscreen') ui.expanded = true
+    ui.link = { invite: { phase: 'form', kind: 'person', email: '', tier: null, ...(c ? { chat: { id: c.id, name: title(c), network: net(c), netName: netName(net(c)) } } : {}) } }
+    renderAll()
+    if (!c) setTimeout(() => $('.inv-mail')?.focus(), 50)
+  }
+  const setInvite = (patch) => { if (ui.link?.invite) { ui.link = { invite: { ...ui.link.invite, ...patch } }; renderLink() } }
+  // `group`: the chat in another app a group link is for.
+  async function makeInvite(kind = 'person', group) {
+    const v = ui.link?.invite
+    if (!v || v.phase === 'busy' || (kind === 'person' && !v.tier)) return
+    const email = v.chat || kind === 'group' ? '' : ($('.inv-mail')?.value || '').trim()
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return setInvite({ email, error: 'That doesn’t look like an email address.' })
+    setInvite({ phase: 'busy', kind, email, error: '' })
     try {
-      const r = await conn.call('invite', { tier })
-      if (!r?.url) throw new Error('No link came back')
-      ui.invite = { phase: 'ready', url: r.url, tier }
+      const made = await conn.call('invite', { for: kind, ...(kind === 'person' ? { tier: v.tier } : {}), ...(email ? { email } : {}), ...(v.chat || group ? { chat: v.chat?.id || group } : {}) })
+      if (!made?.url) throw new Error('No link came back.')
+      setInvite({ phase: 'done', made })
     } catch (e) {
-      ui.invite = { phase: 'error', error: e.message }
+      setInvite({ phase: 'form', error: e.message || 'That didn’t work. Try again.' })
     }
-    showInvite()
+  }
+  // One link for a group chat in another app, made from that chat. (Its name stays here: whoever opens a link can read what is on it.)
+  async function inviteGroup(chatId) {
+    await openInvite()
+    makeInvite('group', chatId)
+  }
+  // ── Your account (account.js) ──
+  const setAccount = (patch) => { if (ui.link?.yours) { ui.link = { yours: { ...ui.link.yours, ...patch } }; renderLink() } }
+  async function account(op, p = {}) {
+    if (op === 'read') { ui.menu = false; ui.link = { yours: {} }; renderAll() }
+    if (ui.link?.yours?.busy) return
+    setAccount({ busy: op, error: '' })
+    try {
+      const { made, ...data } = await conn.call('account', { op, ...p })
+      if (op === 'new_group' && $('.ac-group input')) $('.ac-group input').value = ''
+      setAccount({ data, busy: '', sure: '', made: made || (op === 'read' ? null : ui.link?.yours?.made) })
+      if (op === 'rename') flash('Saved. Your contacts see it now.')
+    } catch (e) { setAccount({ busy: '', sure: '', error: e.message || 'That didn’t work. Try again.' }) }
+  }
+  async function doubt(chatId) {
+    try { ui.doubt = (await conn.call('answer', { id: chatId })).request } catch (e) { flash(e.message) }
+    renderFoot()
+  }
+  async function answerAsk(id, yes) {
+    if (ui.answering.has(id)) return
+    ui.answering.add(id)
+    renderAll()
+    try {
+      const r = await conn.call('answer', { id, yes })
+      if (r?.message) flash(r.message)
+      if (ui.doubt?.id === id) ui.doubt = null
+      if (r?.status === 'kept_apart') ui.apart = r
+      if (S.requests) S.requests.items = asks().filter((x) => x.id !== id || r?.status === 'waiting')
+      if (ui.menu === 'requests' && !asks().length) ui.menu = false
+    } catch (e) {
+      flash(e.message)
+      // Answered elsewhere, or not the same question any more.
+      if (e.code === 'no_request') for (const k of ['doubt', 'apart']) if (ui[k]?.id === id) ui[k] = null
+    }
+    ui.answering.delete(id)
+    renderAll()
   }
 
   // Assists already settled when we arrived show as quiet marks.
@@ -1229,9 +1324,13 @@ export function mount(root, conn) {
   $('.l-search').addEventListener('input', (e) => { ui.query = e.target.value; renderList() })
   root.addEventListener('input', (e) => {
     if (e.target.classList?.contains('gp-q')) gp.search(e.target.value)
+    if (e.target.classList?.contains('inv-mail') && ui.link?.invite?.phase === 'form') $('.inv-f .lk-go').textContent = goLabel(e.target.value)
   })
   // The Connect Slack card: tokens from the form to the node, nowhere else.
   root.addEventListener('submit', (e) => {
+    if (e.target.closest?.('.inv-f')) { e.preventDefault(); return makeInvite() }
+    if (e.target.closest?.('.ac-name')) { e.preventDefault(); return account('rename', { name: $('.ac-name input').value }) }
+    if (e.target.closest?.('.ac-group')) { e.preventDefault(); const name = $('.ac-group input').value.trim(); return name ? account('new_group', { name }) : $('.ac-group input').focus() }
     // Telegram's two-step password: to the node, which hands it to Telegram; nowhere else.
     const tgf = e.target.closest?.('.lk-tg')
     if (tgf) {
@@ -1248,8 +1347,12 @@ export function mount(root, conn) {
   })
   $('.l-search').addEventListener('keydown', (e) => { if (e.key === 'Escape') { ui.searching = false; ui.query = ''; e.target.value = ''; renderList() } })
 
+  const presses = careful(root)
+  presses.look()
+  new MutationObserver(() => presses.look()).observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['hidden'] })
   root.addEventListener('click', (e) => {
     const t = e.target.closest('button, a[data-url], [data-chat]')
+    if (!presses.press(t, e)) return
     if (!t) {
       if (ui.menu && !e.target.closest('.menu')) { ui.menu = false; renderMenu() }
       return
@@ -1258,15 +1361,22 @@ export function mount(root, conn) {
     if (ui.menu && !t.closest('.menu') && !d.menu) { ui.menu = false; renderMenu() }
     if (d.chats) ui.menu = false
     if (gp.click(d)) return
-    if (d.chat) return open(d.chat)
+    if (d.chat) { if (ui.menu) { ui.menu = false; renderMenu() } return open(d.chat) }
     if ('prov' in d) { setProvider(d.prov); const row = t.parentElement; if (row && (t.offsetLeft < row.scrollLeft || t.offsetLeft + t.offsetWidth > row.scrollLeft + row.clientWidth - 22)) row.scrollTo({ left: t.offsetLeft - 16, behavior: 'smooth' }); return }
     if (d.cue) { ui.cueOpen.has(d.cue) ? ui.cueOpen.delete(d.cue) : ui.cueOpen.add(d.cue); return renderMsgs() }
     if (d.moreChats) { ui.listCap = (ui.listCap || LIST_PAGE) + 100; return renderList() }
     if (d.archived) { ui.showArchived = !ui.showArchived; return renderList() }
     if (d.older) { ui.keepPlace = true; t.textContent = 'Loading…'; return loadChat(conn.store, conn.call, ui.cur, { older: true }).then((ok) => { if (!ok) { ui.keepPlace = false; renderMsgs() } }) }
     if (d.dm) return startDM(d.dm)
-    if (d.inviteTier) return makeInvite(d.inviteTier)
-    if (d.invite) return makeInvite()
+    if (d.ask) return answerAsk(d.ask, d.yes === '1')
+    if (d.invite) return openInvite(d.invite === '1' ? null : d.invite)
+    if (d.inviteGroup) return inviteGroup(d.inviteGroup)
+    if (d.invTier) return setInvite({ tier: d.invTier, email: $('.inv-mail')?.value || '', error: '' })
+    if (d.invGroup) return makeInvite('group')
+    if (d.account) return account('read')
+    if ('acctSure' in d) return setAccount({ sure: d.acctSure })
+    if (d.acct) { const [op, id] = d.acct.split(/:(.*)/s); return account(op, { id }) }
+    if (d.invCancel) return act(conn.call('cancel_invite', { code: d.invCancel }))
     if (d.copy) {
       navigator.clipboard?.writeText(d.copy).then(() => { t.textContent = 'Copied' }, () => {
         const code = t.parentElement?.querySelector('code')
@@ -1278,6 +1388,7 @@ export function mount(root, conn) {
     if (d.openAll) {
       return conn.requestDisplayMode('fullscreen').then((m) => {
         if (m !== 'fullscreen') { ui.expanded = true; ui.view = 'list' }
+        if (d.openAll === 'requests') { ui.menu = 'requests'; ui.view = 'list' } // all of them, in the bell's list
         renderAll()
       })
     }
@@ -1307,7 +1418,7 @@ export function mount(root, conn) {
       renderMenu()
       if (ui.menu) {
         $('.menu').scrollTop = 0
-        if (ui.menu === 'settings') return
+        if (ui.menu === 'settings' || ui.menu === 'requests') return
         if (ui.menu !== 'providers') refreshContacts()
         refreshBridges()
       }
@@ -1325,6 +1436,7 @@ export function mount(root, conn) {
     if (d.slackUnlink) return unlinkSlack(d.slackUnlink)
     if (d.slackMore) return startSlack(true)
     if (d.person) return openPerson(d.person)
+    if (d.doubt) return doubt(d.doubt)
     if (d.tier) return setTier(d.tier)
     if (d.agentShare) return setShare(d.agentShare)
     if (d.closeLink) {
@@ -1347,6 +1459,8 @@ export function mount(root, conn) {
     if (ui.link) { clearInterval(linkPoll); ui.link = null; renderLink() } else if (ui.observe) { ui.observe = null; ui.observeFollow = false; layout() === 'compact' ? renderCompact() : renderSheet() } else if (ui.menu) { ui.menu = false; renderMenu() }
   })
 
+  // The app's own menu and notifications open the bell (Window.swift, Program.cs, waffles-app.py).
+  window.wafflesRequests = () => { ui.menu = 'requests'; ui.view = 'list'; renderAll(); return true }
   const wrapped = mountWrapped(root, conn)
   const desktop = connectDesktop(window, renderDesktop)
 
@@ -1405,8 +1519,9 @@ export const SKELETON = `
   <header class="l-head"><b class="l-title">Chats</b>
     <span class="provider-w" hidden><select class="provider" aria-label="Provider"></select></span>
     <button class="ib" data-search="1" title="Search chats and people" aria-label="Search chats and people">${I.search}</button>
+    <button class="ib bell" data-menu="requests" title="Waiting for you" aria-label="Waiting for you">${I.bell}<em class="bell-n" hidden></em></button>
     <button class="ib" data-menu="1" title="New chat" aria-label="New chat">${I.plus}</button>
-    <button class="ib" data-menu="settings" title="Settings" aria-label="Settings" hidden>${I.gear}</button>
+    <button class="ib" data-menu="settings" title="Settings and your account" aria-label="Settings and your account">${I.gear}</button>
   </header>
   <div class="upd" role="status" hidden></div>
   <div class="year" hidden></div>
@@ -1419,6 +1534,7 @@ export const SKELETON = `
   <header class="ch"></header>
   <div class="msgs"></div>
   <div class="foot">
+    <div class="ask-here" role="status" hidden></div>
     <div class="bridge-line" hidden></div>
     <div class="replying"></div>
     <form class="composer" autocomplete="off">

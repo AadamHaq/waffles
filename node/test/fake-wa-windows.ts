@@ -46,7 +46,7 @@ export function msg(o: { fromMe?: boolean; chat: string; stanza: string; partici
   }
 }
 
-export type FakeWaWindows = { dir: string; now: number; put: (store: string, key: string, value: unknown, opts?: { deleted?: boolean }) => void; cachePicture: (filehash: string, body: Buffer) => void }
+export type FakeWaWindows = { dir: string; now: number; put: (store: string, key: string, value: unknown, opts?: { deleted?: boolean }) => void; cachePicture: (filehash: string, body: Buffer) => void; number: (number: string) => void }
 
 export function fakeWhatsAppWindows(root: string, now = Math.floor(Date.now() / 1000)): FakeWaWindows {
   const dir = join(root, 'IndexedDB')
@@ -84,10 +84,12 @@ export function fakeWhatsAppWindows(root: string, now = Math.floor(Date.now() / 
   const ls = join(root, 'Local Storage', 'leveldb')
   mkdirSync(ls, { recursive: true })
   const enc = (s: string) => Uint8Array.from([...s].map((c) => c.charCodeAt(0)))
-  writeLog(join(ls, '000003.log'), [[{ key: enc('_https://web.whatsapp.com\0\x01last-wid-md'), value: enc(`\x01${ME}:7@c.us`), seq: 1 }]])
+  const number = (number: string) => void writeLog(join(ls, '000003.log'), [[{ key: enc('_https://web.whatsapp.com\0\x01last-wid-md'), value: enc(`\x01${number}:7@c.us`), seq: 1 }]])
+  number(ME)
   let seq = 1000
   return {
     dir, now,
+    number, // WhatsApp is signed in on this one from now on
     // A picture WhatsApp has shown lately, as its cache keeps it.
     cachePicture: (filehash, body) => void entryFile(join(root, 'Service Worker', 'CacheStorage', 'aa', 'bb'), String(seq++).padStart(16, '0'),
       `https://_media_cache_v2_.whatsapp.com/lru-media-array-buffer-cache_${encodeURIComponent(filehash)}`, { body: null, raw: body }),

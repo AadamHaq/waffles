@@ -11,6 +11,7 @@ import { startApi } from '../src/api'
 import { login } from '../src/login'
 import { dmId, startNode, type WafflesNode } from '../src/node'
 import { localToken, saveConfig } from '../src/paths'
+import { serverApi } from '../src/server-api'
 import { plist, systemdUnit, unitName } from '../src/service'
 import { fakeServer, type FakeServer } from './fake-server'
 
@@ -306,6 +307,14 @@ describe('the local API', () => {
     expect(seen).toBe(true)
     ac.abort()
   })
+})
+
+test('an error from the server is told in its words; a web page is not one', async () => {
+  const s = Bun.serve({ port: 0, fetch: (q) => (q.url.endsWith('/page') ? new Response('<!doctype html><title>Not here</title>', { status: 404, statusText: 'Not Found' }) : Response.json({ error: 'slow_down', message: 'Try again tomorrow' }, { status: 429 })) })
+  const api = serverApi(s.url.origin)
+  await expect(api.inviteInfo('page')).rejects.toMatchObject({ status: 404, message: '404 Not Found' })
+  await expect(api.inviteInfo('busy')).rejects.toMatchObject({ status: 429, message: 'Try again tomorrow' })
+  s.stop(true)
 })
 
 describe('service', () => {

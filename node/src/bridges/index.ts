@@ -55,6 +55,7 @@ import { telegramApp, telegramClient } from './telegram-client'
 import encodeQR from 'qr'
 
 export type { Bridge, BridgeBatch, BridgedChatState, BridgeStatus, BridgedMessage, BridgedPerson, MailAccount, Network } from './types'
+export { SENDER_IDS } from './types'
 
 export const NETWORKS: Network[] = ['whatsapp', 'slack', 'teams', 'email', 'discord', 'imessage', 'telegram']
 

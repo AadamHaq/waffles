@@ -14,7 +14,7 @@
 //
 // The desktop serves both tools and the panel over stdio.
 //   model-visible  waffles_panel, waffles_inbox, waffles_read, waffles_send,
-//                  waffles_agent_send, waffles_propose, waffles_contacts, waffles_invite, waffles_feedback,
+//                  waffles_agent_send, waffles_propose, waffles_contacts, waffles_invite, waffles_requests, waffles_account, waffles_feedback,
 //                  waffles_settings, waffles_free_busy, waffles_send_file, waffles_fetch_file,
 //                  waffles_sign_in (local only: the link to link this computer)
 //   app-only       the panel's own tools (waffles_sync, _approve, _dismiss, _digest, ...)
@@ -34,7 +34,7 @@ import { installService, label as serviceLabel, serviceInstalled, uninstallServi
 import { showApp } from './show-app'
 import { agentStartsApp, findMacApp, launchMacApp, type MacApp } from './mac'
 import { AGENT_SEND_DESCRIPTION, CHANNEL_INSTRUCTIONS, CORE_INSTRUCTIONS, FEEDBACK_DESCRIPTION, FETCH_FILE_DESCRIPTION, PROPOSE_DESCRIPTION, SEND_DESCRIPTION, SEND_FILE_DESCRIPTION } from './instructions'
-import { CONTACTS_DESCRIPTION, FREE_BUSY_DESCRIPTION, LOCAL_INBOX_DESCRIPTION, INVITE_DESCRIPTION, READ_DESCRIPTION, SETTINGS_DESCRIPTION, freeBusyShape, inviteShape, listShapes, settingsShape } from './mcp-shapes'
+import { ACCOUNT_DESCRIPTION, CONTACTS_DESCRIPTION, FREE_BUSY_DESCRIPTION, LOCAL_INBOX_DESCRIPTION, INVITE_DESCRIPTION, READ_DESCRIPTION, REQUESTS_DESCRIPTION, SETTINGS_DESCRIPTION, accountShape, freeBusyShape, inviteShape, listShapes, requestsShape, settingsShape } from './mcp-shapes'
 import { APP_NOT_SHOWN, APP_SHOWN, PANEL_META, PANEL_SHOWN, PANEL_TOOL, PANEL_TOOL_DESCRIPTION, PANEL_URI_BASE, PANEL_URI_TEMPLATE, PROPOSE_WAITING, RENEW_TTL_MS, drawsNoPanel, panelUri, freshSecret, localPanelSecret, panelKeys, panelOnly, withPanelKey } from './panel'
 import type { CallFrom } from './node'
 
@@ -155,9 +155,9 @@ export function createMcpServer(o: { call: Call; home: string; origin: string; h
 
   // A tool newer than the node answering it (a new MCP with an older desktop
   // app or `waffles daemon` still running): say so plainly, not "Unknown method".
-  const newer = (method: string, missing: string, withHarness = false) => async (args: Record<string, unknown> = {}) => {
+  const newer = (method: string, missing: string, withHarness = false, from: CallFrom = AGENT) => async (args: Record<string, unknown> = {}) => {
     try {
-      return forModel(await o.call(method, withHarness ? { ...args, harness: harness() } : args, AGENT))
+      return forModel(await o.call(method, withHarness ? { ...args, harness: harness() } : args, from))
     } catch (e) {
       const err = e as LocalError
       if (err.code === 'unknown_method' || /Unknown method/.test(err.message || '')) return fail({ code: 'node_too_old', message: oldNodeMessage(missing) })
@@ -333,17 +333,35 @@ export function createMcpServer(o: { call: Call; home: string; origin: string; h
     if (typeof args.who === 'string' && args.who.trim()) return newer('person', 'Looking people up')({ who: args.who })
     return tool('contacts')({ ...args, summary: true })
   })
+  // The same tool for the model and the panel: with the panel's key it is the person, else their AI.
+  const either = (method: string, args: Record<string, unknown>, missing: string) => {
+    const { panel, ...rest } = args
+    const person = keys.verify(panel, BIND).ok
+    return newer(method, missing, false, person ? { person: true, panel: true } : AGENT)(rest)
+  }
   registerAppTool(server, 'waffles_invite', {
-    title: 'Waffles invite link',
+    title: 'Invite someone to Waffles',
     description: INVITE_DESCRIPTION,
     inputSchema: z.object({ ...inviteShape(z), panel: panelArg }),
-    annotations: { title: 'Make a Waffles invite link', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { title: 'Invite someone to Waffles', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     _meta: modelToo,
-  }, async (args: Record<string, unknown> = {}) => {
-    // The model's link is at the default tier or below (the node refuses more); the panel is the person.
-    const { panel, ...rest } = args
-    try { return forModel(await o.call('invite', rest, keys.verify(panel, BIND).ok ? { person: true, panel: true } : AGENT)) } catch (e) { return fail(e) }
-  })
+  }, async ({ take_back, ...args }: Record<string, unknown> = {}) =>
+    // The model's invite is at the default tier or below (the node refuses more); the panel is the person.
+    take_back ? either('cancel_invite', { code: take_back, confirm: args.confirm, panel: args.panel }, 'Taking back an invite') : either('invite', args, 'Inviting people'))
+  registerAppTool(server, 'waffles_requests', {
+    title: 'People waiting for an answer',
+    description: REQUESTS_DESCRIPTION,
+    inputSchema: z.object({ ...requestsShape(z), panel: panelArg }),
+    annotations: { title: 'People waiting for an answer', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    _meta: modelToo,
+  }, async (args: Record<string, unknown> = {}) => either(args.id ? 'answer' : 'requests', args.id ? args : { fresh: true, panel: args.panel }, 'Answering who is waiting'))
+  registerAppTool(server, 'waffles_account', {
+    title: 'Your Waffles account',
+    description: ACCOUNT_DESCRIPTION,
+    inputSchema: z.object({ ...accountShape(z), panel: panelArg }),
+    annotations: { title: 'Your Waffles account', readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    _meta: modelToo,
+  }, async ({ action, ...args }: Record<string, unknown> = {}) => either('account', { ...args, op: action }, 'Your account'))
   registerAppTool(server, 'waffles_feedback', {
     title: 'Send feedback about Waffles',
     description: FEEDBACK_DESCRIPTION(4000),
@@ -658,6 +676,13 @@ function startChannel(server: McpServer, home: string, log: (...a: unknown[]) =>
             let ev: any
             try { ev = JSON.parse(line.slice(5)) } catch { continue }
             if (typeof ev.seq === 'number') { if (ev.seq <= since) continue; since = ev.seq }
+            // Someone new is waiting for the user's answer, or is connected. Who, they chose themselves: that is
+            // for waffles_requests to say, as somebody's words, not for a line that comes from Waffles.
+            if (ev.type === 'requests' && ev.fresh?.length) {
+              for (const x of (ev.items || []).filter((i: any) => ev.fresh.includes(i.id)))
+                await server.server.notification({ method: 'notifications/claude/channel', params: { content: x.yes ? 'Someone is waiting for your user\'s answer in Waffles. waffles_requests says who, and what they want.' : 'Your user has a new contact on Waffles. waffles_requests says who.', meta: { author: 'Waffles', request_id: String(x.id) } } } as any).catch((e) => log('channel:', (e as Error).message))
+              continue
+            }
             if (ev.type !== 'message' || !ev.message || ev.message.from === me) continue
             const m = ev.message
             const a = m.attachment || {}

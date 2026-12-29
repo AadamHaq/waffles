@@ -6,7 +6,11 @@
 //   waffles open [--browser]          bring the Mac app's window forward; without the app (or with --browser), open the sidebar in your browser
 //   waffles mcp                       stdio MCP server for Claude Code / Codex CLI
 //   waffles contacts [whatsapp [name]] who you can message
-//   waffles invite <level>            make an invite link for someone new
+//   waffles invite <level> [email]    invite someone: by the email they use on Waffles (--confirm), or with a link only they can use
+//   waffles invite group [name]       one link for a group chat (--confirm)
+//   waffles requests [yes|no <id>]    who is waiting for your answer, and answering (--confirm)
+//   waffles accept <link>             take an invite someone sent you (--confirm)
+//   waffles account [name <new name> | remove <computer> | open [page]]  your account (the first two: --confirm)
 //   waffles whatsapp status           what Waffles has of your WhatsApp, and whether it is keeping up
 //   waffles whatsapp reimport         read WhatsApp history again (--days N, --all, --per-chat N, --chats N)
 //   waffles whatsapp link             connect WhatsApp (Windows, ZapZap on Linux): restarts it once to take its key
@@ -44,7 +48,14 @@ const HELP = `Waffles: messages beside your agent (the command is waffles)
                                    --browser (always the browser)
   waffles contacts               list the people you can message
                                    waffles contacts whatsapp [name]
-  waffles invite <level>         make an invite link for someone new: close, team, group or acquaintance
+  waffles invite <level> [email] invite someone, as close, team, group or acquaintance:
+                                   by the email they use on Waffles (--confirm), or with a link only they can use
+                                   waffles invite group [name] --confirm  one link for a group chat
+  waffles requests               who is waiting for your answer
+                                   yes|no <id> --confirm
+  waffles accept <link>          take an invite someone sent you (--confirm)
+  waffles account                your name, your computers, your groups
+                                   name <new name> --confirm | remove <computer> --confirm | open [link|sign_in|delete]
   waffles mcp                    MCP server for Claude Code and Codex
                                    claude mcp add waffles -- waffles mcp
   waffles whatsapp status        what Waffles has of your WhatsApp
@@ -774,6 +785,8 @@ const when = (t: number) => new Date(t).toLocaleString('en-GB', { weekday: 'shor
 const opt = (args: string[], name: string) => flag(args, `--${name}`)
 const positional = (args: string[]) => { const out: string[] = []; for (let i = 0; i < args.length; i++) { if (args[i].startsWith('--')) { i++; continue } out.push(args[i]) } return out }
 
+const words = (args: string[]) => args.filter((a) => !a.startsWith('--')) // for commands whose flags take no value
+
 function agentLine(a: any): string {
   if (!a) return 'Agent: not available on this node.'
   const t = a.today
@@ -921,7 +934,7 @@ async function main() {
       const wa = Number((await local.rpc('contacts', { summary: true, limit: 1 }).catch(() => null))?.whatsapp || 0)
       for (const c of list) say(`${c.user.name.padEnd(24)} ${c.user.email || ''}`)
       say(`${list.length} Waffles contact${list.length === 1 ? '' : 's'}${wa ? `, ${num(wa)} WhatsApp` : ''}`)
-      if (!list.length) say('Nobody you know is on Waffles yet. Run `waffles invite` and send someone the link.')
+      if (!list.length) say('Nobody you know is on Waffles yet. Invite someone with `waffles invite`.')
       if (wa) say('The people from WhatsApp are in your chats: `waffles open`, or look one up with `waffles contacts whatsapp <name>`.')
       return
     }
@@ -930,9 +943,75 @@ async function main() {
       if (!cfg.deviceToken) return say('Not signed in. Run `waffles login`.')
       const level = sub
       const levels = TIERS.map((t) => `  ${t.padEnd(13)} ${TIER_PEOPLE[t].who}`).join('\n')
-      if (!isTier(level)) return say(`How do you know them? \`waffles invite <level>\`:\n${levels}`)
+      if (!isTier(level)) return say(`How do you know them? \`waffles invite <level> [their email on Waffles]\`:\n${levels}`)
+      const as = `You'll be on each other's list as ${TIER_PEOPLE[level].name}. ${TIER_PEOPLE[level].shares}`
+      const args = words(rest), email = args.find((a) => a.includes('@')), confirm = rest.includes('--confirm')
+      const again = `Run it again with --confirm to go ahead:\n  waffles invite ${[level, ...args].join(' ')} --confirm`
+      // "group" is a level for one person too; without an address it is the link for a group chat.
+      if (level === 'group' && !email) {
+        if (!confirm) return say(`Whoever opens a group link is connected with you at once, up to 100 people. ${as}\n${again}`)
+        const { url } = await nodeRpc('invite', { for: 'group', ...(args.length ? { name: args.join(' ') } : {}), confirm })
+        return say(`Post this link in the group chat. Everyone who opens it joins you, up to 100 people:\n  ${url}\n\n${as}`)
+      }
+      if (email) {
+        if (!confirm) return say(`This asks ${email} to connect with you. ${as}\n${again}`)
+        const { url } = await nodeRpc('invite', { tier: level, email, confirm })
+        return say(`Asked ${email}. If they use Waffles it's in their app now, and you're connected when they accept.\nIf they don't yet, send them this link; it works once they sign up with that address:\n  ${url}\n\n${as}`)
+      }
       const { url } = await serverApi(cfg.server, cfg.deviceToken).invite({ tier: level })
-      return say(`Send this link to someone you want on Waffles:\n  ${url}\n\nYou'll be on each other's list as ${TIER_PEOPLE[level].name}. ${TIER_PEOPLE[level].shares}`)
+      return say(`Send this link to one person, in a private chat. It only works for them:\n  ${url}\n\n${as}`)
+    }
+    // Who is waiting for an answer (requests.ts). A yes lets someone in and a no lasts, so either takes --confirm.
+    case 'requests': {
+      const { requests, sent } = await nodeRpc('requests', { fresh: true })
+      const line = (x: { id: string; title: string; detail: string; note?: string; yes?: string }) => say(`${x.title}\n   ${x.detail}${x.note ? `\n   ${x.note}` : ''}${x.yes ? `\n   waffles requests yes ${x.id} --confirm, or no ${x.id} --confirm` : ''}`)
+      if (sub === 'yes' || sub === 'no') {
+        // By its id: a place in the list may be somebody else's by the time they answer.
+        // Or an invite link, or a chat, for the question about it. About a chat there can be more than one.
+        const id = words(rest)[0], confirm = rest.includes('--confirm')
+        const waits = requests.find((r: { id: string }) => r.id === id), got = waits || !id ? null : await nodeRpc('answer', { id }).catch(() => null), x = waits ?? got?.request
+        if (!id || (!x && !confirm)) return say('Which one? `waffles requests` lists them, each with how to answer it.')
+        if (x?.yes && (!confirm || x.id !== id)) {
+          say(`${x.title}\n${x.detail}${x.note ? `\n${x.note}` : ''}\n${x.id === id ? 'Run the same command again with --confirm' : `Run waffles requests ${sub} ${x.id} --confirm`} to say ${sub}.`)
+          if (got?.others) { say('\nAlso about this chat:'); got.others.forEach(line) }
+          return
+        }
+        const r = await nodeRpc('answer', { id, yes: sub === 'yes', confirm })
+        return say(r.message || 'Done.')
+      }
+      if (!requests.length) say('Nobody is waiting for you.')
+      requests.forEach(line)
+      const open = sent.filter((i: { kind: string; uses: number }) => i.kind === 'group' || !i.uses)
+      if (open.length) say(`\nInvites you've sent: ${open.map((i: { email?: string; label?: string; for?: string; kind: string }) => i.email || i.label || i.for || (i.kind === 'group' ? 'a group link' : 'a link')).join(', ')}`)
+      return
+    }
+    case 'accept': {
+      if (!sub) return say('Usage: waffles accept <the invite link> --confirm')
+      if (!rest.includes('--confirm')) return say(`This connects you with whoever made the invite. Run it again with --confirm to go ahead:\n  waffles accept ${sub} --confirm`)
+      return say((await nodeRpc('answer', { id: sub, yes: true, confirm: true })).message)
+    }
+    case 'account': {
+      const args = words(rest)
+      if (sub === 'open') return say(`Opened ${(await nodeRpc('account', { op: 'open', page: args[0] || 'account' })).what} in your browser.`)
+      if (sub === 'name') {
+        const name = args.join(' ')
+        if (!name) return say('Usage: waffles account name <what your contacts should see>')
+        if (!rest.includes('--confirm')) return say(`Everyone connected with you will see "${name}". Run it again with --confirm to go ahead.`)
+        return say(`Your contacts now see: ${(await nodeRpc('account', { op: 'rename', name, confirm: true })).name}`)
+      }
+      const a = await nodeRpc('account')
+      if (sub === 'remove') {
+        const c = a.computers.find((x: { id: string; name: string }) => x.id === args[0] || x.name.toLowerCase() === args.join(' ').toLowerCase())
+        if (!c) return say(`Which computer? You have: ${a.computers.map((x: { name: string }) => x.name).join(', ')}`)
+        if (!rest.includes('--confirm')) return say(`This signs Waffles out on ${c.name}. Run it again with --confirm to go ahead.`)
+        await nodeRpc('account', { op: 'remove_computer', id: c.id, confirm: true })
+        return say(`Removed ${c.name}.`)
+      }
+      say(`${a.name}, signed in as ${a.email}`)
+      say(`Computers: ${a.computers.map((c: { name: string; this?: boolean; online: boolean }) => `${c.name}${c.this ? ' (this one)' : c.online ? ' (online)' : ''}`).join(', ')}`)
+      say(`Your contacts know you by: ${a.knownAs.map((k: { app: string; value: string }) => `${k.app} ${k.value}`).join(', ')}`)
+      if (a.groups.length) say(`Groups: ${a.groups.map((g: { title: string; people: number; link: string }) => `${g.title}, ${g.people} ${g.people === 1 ? 'person' : 'people'} (${g.link})`).join('; ')}`)
+      return
     }
     case 'supervise': {
       const { supervise } = await import('./supervise')

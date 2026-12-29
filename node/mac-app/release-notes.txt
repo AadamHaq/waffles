@@ -1,2 +1,3 @@
-New: Telegram. Press + and pick it, then scan the code with your phone to sign in.
-Nothing from Telegram comes in until you switch a chat on. Waffles only reads there: it never sends and never marks anything read.
+Invites now only work for the person you send them to. You can also invite someone by the email they use on Waffles.
+New: the bell at the top of your chats shows who wants to connect. Your account is behind the gear, and your AI can do all of this too.
+Waffles now updates itself at most once a day. If Claude or another AI app is open, quit it and open it again to finish updating.

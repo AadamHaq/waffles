@@ -76,6 +76,7 @@ export type BridgedMessage = {
   // `account`: which of the owner's own addresses this chat is on (email, where a person has several).
   chat: { id: string; kind: 'dm' | 'group'; title: string; members: BridgedPerson[]; account?: string }
   id: string
+  ownId?: boolean // the other side has another id for it (a text message in the Messages app)
   from: string // a bridged person's id; '' when fromMe
   fromMe?: boolean // the owner wrote it (on their phone, or through us)
   sender?: BridgedPerson // who wrote it, for groups where they may be new
@@ -97,6 +98,11 @@ export type BridgedPhoto = { data: Uint8Array; mime: string; preview?: boolean }
 // read), so opening it in Waffles leaves it as it is.
 export type BridgedChatState = { id: string; unread: number; archived?: boolean; marked?: boolean; muted?: boolean; readThereOnly?: boolean }
 
+// Where the sender's own app picks a message's id, at random. So only the people in the chat have it (../invites.ts goes
+// by that), and someone can give a message of theirs the id of another person's (node.ts, ingest). Everywhere else the
+// network's servers number them.
+export const SENDER_IDS = new Set(['whatsapp', 'imessage'])
+
 // A bridge that follows a store (the local WhatsApp bridge) hands things over
 // in batches. The node answers whether it took the batch: `false` means "not
 // now" (not signed in, say), and the bridge keeps its place and offers the
@@ -110,7 +116,9 @@ export type BridgeBatch = {
   ownsUnread?: boolean
   updates?: BridgedMessage[] // messages handed over before whose words changed since (an edit, a caption that came later), or that had no words then
   filled?: boolean // `updates` are words that could not be read before (a key that came later), not edits
-  removed?: string[] // message ids that were deleted
+  // Messages that were deleted. For a network in SENDER_IDS, whether the owner wrote it, and on WhatsApp the chat it is
+  // gone from (a broadcast is in several, under one id) and the number of who that is with.
+  removed?: (string | { id: string; mine: boolean; chat?: string; number?: string })[]
   chats?: BridgedChatState[]
 }
 

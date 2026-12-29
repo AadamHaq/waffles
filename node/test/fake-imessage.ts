@@ -62,13 +62,13 @@ export function fakeMessages(dir: string) {
   function message(chatKey: string, text: string | null, o: { fromMe?: boolean; from?: string; ts?: number; id?: string; plain?: boolean; read?: boolean; itemType?: number; tapback?: string; reply?: string; attachments?: { mime: string | null; name: string }[] } = {}) {
     const pk = chats.get(chatKey)
     if (!pk) throw new Error(`no chat ${chatKey}`)
-    const ident = (db.query('SELECT chat_identifier i, style s FROM chat WHERE ROWID = ?').get(pk) as { i: string; s: number })
+    const ident = (db.query('SELECT chat_identifier i, style s, service_name via FROM chat WHERE ROWID = ?').get(pk) as { i: string; s: number; via: string })
     const guid = o.id ?? `FAKE-${String(++n).padStart(6, '0')}`
     const date = apple(o.ts ?? Date.now())
     const from = o.fromMe ? 0 : handle(o.from ?? (ident.s === 45 ? ident.i : 'unknown'))
     const r = db.query(`INSERT INTO message (guid, text, attributedBody, handle_id, service, date, is_from_me, is_read, item_type, associated_message_type, associated_message_guid, cache_has_attachments, thread_originator_guid)
-      VALUES (?, ?, ?, ?, 'iMessage', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ROWID pk`)
-      .get(guid, o.plain ? text : null, text !== null && !o.plain ? attributedBody(text) : null, from, date, o.fromMe ? 1 : 0, o.fromMe || o.read ? 1 : 0, o.itemType ?? 0, o.tapback ? 2000 : 0, o.tapback ?? null, o.attachments?.length ? 1 : 0, o.reply ?? null) as { pk: number }
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ROWID pk`)
+      .get(guid, o.plain ? text : null, text !== null && !o.plain ? attributedBody(text) : null, from, ident.via, date, o.fromMe ? 1 : 0, o.fromMe || o.read ? 1 : 0, o.itemType ?? 0, o.tapback ? 2000 : 0, o.tapback ?? null, o.attachments?.length ? 1 : 0, o.reply ?? null) as { pk: number }
     db.query('INSERT INTO chat_message_join (chat_id, message_id, message_date) VALUES (?, ?, ?)').run(pk, r.pk, date)
     for (const a of o.attachments ?? []) {
       const at = db.query('INSERT INTO attachment (guid, mime_type, transfer_name) VALUES (?, ?, ?) RETURNING ROWID pk').get(`att-${guid}-${a.name}`, a.mime, a.name) as { pk: number }

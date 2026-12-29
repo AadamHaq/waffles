@@ -21,6 +21,7 @@ export function fakeServer() {
   const tiers = new Map<string, string>() // `${owner}>${contact}` → tier (policy.ts); unset: the server's default
   const groups: { chat: string; title: string; members: string[] }[] = []
   const identities = new Map<string, unknown[]>() // userId → verified identities (the server's shape)
+  const asks = new Map<string, any[]>(), sent = new Map<string, any[]>(), answers: { userId: string; id: string; yes: boolean }[] = []
   const feedback: { userId: string; body: any }[] = []
   let n = 0
 
@@ -84,7 +85,19 @@ export function fakeServer() {
       if (p === '/api/groups') return json(groups.filter((g) => g.members.includes(d.userId)).map((g) => ({ id: g.chat.slice(4), url: '', ...g })))
       const m = p.match(/^\/api\/users\/([^/]+)\/devices$/)
       if (m) return json([...devices.values()].filter((x) => x.userId === decodeURIComponent(m[1])).map(pub))
-      if (req.method === 'POST' && p === '/api/invites') { const b = await req.json().catch(() => ({})); return json({ code: 'inv1', url: `${server.url}i/inv1`, tier: b.tier ?? (b.kind === 'group' ? 'group' : 'team') }) }
+      if (req.method === 'POST' && p === '/api/invites') { const b = await req.json().catch(() => ({})); const code = `invite${++n}`; const i = { code, url: `${server.url}i/${code}`, kind: b.kind ?? 'person', label: b.label ?? null, email: b.email ?? null, tier: b.tier ?? (b.kind === 'group' ? 'group' : 'team'), at: Date.now(), expiresAt: Date.now() + 864e5, uses: 0 }; sent.set(d.userId, [i, ...(sent.get(d.userId) || [])]); return json(i) }
+      const inv = p.match(/^\/api\/invites\/([^/]+)$/)
+      if (req.method === 'DELETE' && inv) { const mine = sent.get(d.userId) || []; sent.set(d.userId, mine.filter((i) => i.code !== inv[1])); return mine.some((i) => i.code === inv[1]) ? json({ ok: true }) : json({ error: 'no_invite', message: 'No invite of yours like that' }, 404) }
+      // Who is waiting for this person's yes (ask() puts them there).
+      if (p === '/api/requests') return json({ requests: asks.get(d.userId) || [], sent: sent.get(d.userId) || [] })
+      const an = p.match(/^\/api\/requests\/([^/]+)$/)
+      if (req.method === 'POST' && an) {
+        const list = asks.get(d.userId) || [], id = decodeURIComponent(an[1]), r = list.find((x) => x.id === id), { yes } = await req.json()
+        answers.push({ userId: d.userId, id, yes })
+        if (!r) return json({ error: 'no_request', message: "That isn't waiting any more" }, 404)
+        asks.set(d.userId, list.filter((x) => x.id !== id))
+        return json({ status: yes ? 'connected' : r.kind === 'invited' ? 'declined' : 'refused', user: r.user })
+      }
       // Encrypted file contents (the real server's blob store, in memory).
       if (req.method === 'POST' && p === '/api/blobs') { const b = new Uint8Array(await req.arrayBuffer()); const id = `b${++n}`; blobs.set(id, b); return json({ id, size: b.length }) }
       const bl = p.match(/^\/api\/blobs\/([^/]+)$/)
@@ -132,6 +145,12 @@ export function fakeServer() {
   return {
     url: server.url.origin,
     frames,
+    answers,
+    // Someone is waiting for this person's yes, as the server would say it.
+    ask(userId: string, r: Record<string, unknown>) {
+      asks.set(userId, [...(asks.get(userId) || []), { at: Date.now(), tier: 'team', ...r }])
+      this.push(userId, { t: 'requests' })
+    },
     identities,
     feedback,
     mailbox,

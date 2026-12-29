@@ -43,7 +43,13 @@ does with what it receives. You can check what your computer sends.
   encrypted files for 30 days. It can't open them. If you or your agent quotes
   an app message in a Waffles message, the quote is inside the sealed message.
 - Accounts on other apps: your WhatsApp number, and the ID, username or email of
-  any Slack, Discord, Microsoft, Google or Apple account you link. When a contact verifies theirs by sending you a code
-  on WhatsApp: the code and their number.
+  any Slack, Discord, Microsoft, Google or Apple account you link.
+- Invites you make: the level, the name you give one, and the email it is for.
+  When someone opens your personal link: that they did, the ids of the messages
+  that brought it to them, hashed so that only a computer with the same message
+  can recognise one, and your computer's yes. Not which message or chat it was
+  ([how that is decided](docs/permissions.md#whose-link-is-it)).
+  When a chat on your computer holds someone else's invite link, your node asks
+  who made it, as anyone opening the link would, without saying who you are.
 - Feedback you choose to send. Messages you send to the "Waffles feedback"
   contact go to us, so we can read those.

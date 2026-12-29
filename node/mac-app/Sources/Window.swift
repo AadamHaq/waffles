@@ -130,6 +130,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
   private var desktopSent = ""
   private var pageReady = false
   private var yearWaiting = false
+  private var requestsWaiting = false
 
   override init() {
     let w = ShellWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
@@ -199,6 +200,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
         desktopSent = ""
         pageReady = true
         if yearWaiting { playYear() }
+        if requestsWaiting { showRequests() }
       }
       onDesktop?(m)
       return
@@ -366,6 +368,12 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
   func playYear() {
     yearWaiting = !pageReady
     if pageReady { evaluate("window.wafflesWrapped && window.wafflesWrapped(); 0") }
+  }
+
+  // The bell: who is waiting for an answer (ui/src/requests.js).
+  func showRequests() {
+    requestsWaiting = !pageReady
+    if pageReady { evaluate("window.wafflesRequests && window.wafflesRequests(); 0") }
   }
 
   func evaluate(_ js: String) { web.evaluateJavaScript(js, completionHandler: nil) }

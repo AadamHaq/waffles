@@ -181,7 +181,7 @@ the process (run from a terminal, that is the terminal).
 
 ## Updates
 
-Every six hours (and a minute after launch) the app fetches
+Every six hours (and a minute after launch), unless it already updated that day, the app fetches
 `<server>/dl/waffles-macos.json`. If its `build` is higher than the app's, it
 downloads the zip for this chip to a temporary folder and checks, before
 touching anything: size and SHA-256 from the manifest; that it has the

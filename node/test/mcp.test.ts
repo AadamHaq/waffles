@@ -24,7 +24,7 @@ const BOB = { id: 'u_bob', name: 'Bob' }
 const CAROL = { id: 'u_carol', name: 'Carol' }
 const CLI = join(import.meta.dir, '..', 'src', 'cli.ts')
 const APP_ONLY = ['waffles_sync', 'waffles_messages', 'waffles_approve', 'waffles_dismiss', 'waffles_set_sees', 'waffles_react', 'waffles_mark_read', 'waffles_bridge', 'waffles_send_own', 'waffles_create_chat', 'waffles_send_file_own', 'waffles_file_data', 'waffles_set_tier', 'waffles_digest', 'waffles_agent_audit', 'waffles_agent_share']
-const MODEL = ['waffles_panel', 'waffles_inbox', 'waffles_read', 'waffles_send', 'waffles_propose', 'waffles_sign_in', 'waffles_contacts', 'waffles_invite', 'waffles_send_file', 'waffles_fetch_file', 'waffles_agent_send', 'waffles_feedback', 'waffles_settings', 'waffles_free_busy']
+const MODEL = ['waffles_panel', 'waffles_inbox', 'waffles_read', 'waffles_send', 'waffles_propose', 'waffles_sign_in', 'waffles_contacts', 'waffles_invite', 'waffles_requests', 'waffles_account', 'waffles_send_file', 'waffles_fetch_file', 'waffles_agent_send', 'waffles_feedback', 'waffles_settings', 'waffles_free_busy']
 
 let fake: FakeServer
 const uiFile = join(mkdtempSync(join(tmpdir(), 'waffles-ui-')), 'sidebar.html')
@@ -138,6 +138,43 @@ describe('waffles mcp', () => {
     expect(close.isError).toBe(true)
     expect(close.content[0].text).toContain('only the person')
     expect((await m.call('waffles_invite', { tier: 'team' })).isError).toBeFalsy()
+
+    // Someone waiting: the model hears of it and passes on the user's answer, which it has to have.
+    const [marta, max] = [{ id: 'u_marta', name: 'Marta', email: 'marta@example.com', avatar: null }, { id: 'u_max', name: 'Max', email: 'max@example.com', avatar: null }]
+    fake.ask(CAROL.id, { id: 'askmarta1', kind: 'invited', user: marta })
+    fake.ask(CAROL.id, { id: 'askmax001', kind: 'invited', user: max, tier: 'close' })
+    await until(async () => sc(await m.call('waffles_inbox')).requests?.waiting === 2, 'in the inbox')
+    const list = sc(await m.call('waffles_requests'))
+    expect(list.requests.find((x: any) => x.id === 'askmarta1')).toMatchObject({ title: 'Marta wants to connect', detail: 'marta@example.com', yes: 'Accept', no: 'Decline' })
+    const unasked = await m.call('waffles_requests', { id: 'askmarta1', yes: true })
+    expect([unasked.isError, unasked.structuredContent.error.code]).toEqual([true, 'needs_confirm'])
+    expect(unasked.content[0].text).toBe('Ask the user first, in this conversation, and pass confirm: true only if they say yes. What it is about, with names as those people wrote them: "Marta wants to connect (marta@example.com). As Team. Your AIs share work context, files and when you’re free. Nothing personal without asking."')
+    const tooClose = await m.call('waffles_requests', { id: 'askmax001', yes: true, confirm: true })
+    expect(tooClose.structuredContent.error.code).toBe('needs_person')
+    expect(fake.answers).toEqual([])
+    expect(sc(await m.call('waffles_requests', { id: 'askmarta1', yes: true, confirm: true }))).toMatchObject({ status: 'connected', message: 'Connected with Marta, as Team.' })
+    // A no lasts, so it is the user's word too; the panel, with its key, is the person.
+    fake.ask(CAROL.id, { id: 'askmarta2', kind: 'invited', user: marta })
+    await until(async () => sc(await m.call('waffles_requests')).requests.length === 2, 'asked again')
+    const no = await m.call('waffles_requests', { id: 'askmarta2', yes: false })
+    expect([no.structuredContent.error.code, no.content[0].text]).toEqual(['needs_confirm', 'Ask the user first, in this conversation, and pass confirm: true only if they say no. What it is about, with names as those people wrote them: "Marta wants to connect (marta@example.com). A no lasts: they can\'t ask again."'])
+    expect(sc(await m.call('waffles_requests', { id: 'askmarta2', yes: false, confirm: true }))).toMatchObject({ status: 'declined' })
+    const own = String(((await m.client.readResource({ uri: 'ui://waffles/panel' })).contents[0] as any).text.match(/__WAFFLES_PANEL__="([^"]+)"/)?.[1])
+    expect(sc(await m.bare('waffles_requests', { id: 'askmax001', yes: true, panel: own }))).toMatchObject({ status: 'connected', message: 'Connected with Max, as Close.' })
+    expect(fake.answers).toEqual([{ userId: CAROL.id, id: 'askmarta1', yes: true }, { userId: CAROL.id, id: 'askmarta2', yes: false }, { userId: CAROL.id, id: 'askmax001', yes: true }])
+
+    // By email, and taken back.
+    const unsaid = await m.call('waffles_invite', { tier: 'team', email: 'new@example.com' })
+    expect(unsaid.structuredContent.error.code).toBe('needs_confirm')
+    expect(unsaid.content[0].text).toContain('new@example.com is asked to connect with them, as Team. Once they accept: Your AIs share')
+    expect(sc(await m.call('waffles_requests')).sent.map((x: any) => x.email)).not.toContain('new@example.com')
+    const mail = sc(await m.call('waffles_invite', { tier: 'team', email: 'new@example.com', confirm: true }))
+    expect(mail).toMatchObject({ email: 'new@example.com', kind: 'person' })
+    expect(mail.next).toContain('it works once they sign up with that address')
+    expect(sc(await m.call('waffles_requests')).sent.map((x: any) => x.email)).toContain('new@example.com')
+    expect((await m.call('waffles_invite', { take_back: mail.code })).structuredContent.error.code).toBe('needs_confirm')
+    await m.call('waffles_invite', { take_back: mail.code, confirm: true })
+    expect(sc(await m.call('waffles_requests')).sent.map((x: any) => x.email)).not.toContain('new@example.com')
 
     // The key: in the UI resource; never in a tool description, a model tool's answer, or stderr.
     const html = String(((await m.client.readResource({ uri: 'ui://waffles/panel' })).contents[0] as any).text)

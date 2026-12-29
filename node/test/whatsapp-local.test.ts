@@ -26,6 +26,7 @@ const MY_LID = '111111111111111@lid'
 const MUM = '447700900111@s.whatsapp.net'
 const SAM = '222222222222222@lid' // a DM WhatsApp keeps under a lid; his number is in LID.sqlite
 const GROUP = '120363000000000001@g.us'
+const KIT = '447700900555@s.whatsapp.net', KIT_LID = '555555555555555@lid' // the same person, in WhatsApp's two spellings
 const DAY = 86400_000
 
 async function until<T>(fn: () => T | Promise<T>, what = 'condition', ms = 5000): Promise<NonNullable<T>> {
@@ -51,6 +52,7 @@ function seed(wa: FakeWhatsApp) {
   wa.lidOf(SAM, '447700900222')
   wa.lidOf(MY_LID, '447700900000')
   wa.lidOf('333333333333333@lid', '447700900333')
+  wa.lidOf(KIT_LID, '447700900555')
   wa.member(GROUP, '333333333333333@lid', 'Priya')
   wa.member(GROUP, '447700900444@s.whatsapp.net', null, 'Tom')
 
@@ -194,6 +196,41 @@ describe('the bridge by itself', () => {
     expect(got.map((m) => [m.text, !!m.history])).toEqual([['while you were away', false]])
   })
 
+  test('whose WhatsApp it is, is looked up again: written down only later, or signed in on another number since', async () => {
+    const h = mkdtempSync(join(tmpdir(), 'waffles-wal-whose-')), account: { jid: string; name?: string } = { jid: '' }, said: unknown[] = []
+    const open = () => { const b = new WhatsAppLocalBridge({ home: h, dataDir: wa.dir, autoLink: false, account, pollMs: 20 }); b.onStatus((s) => { said.push(s.account) }); return b }
+    let b = open()
+    expect(await b.link()).toMatchObject({ status: 'linked', account: null })
+    await b.stop()
+    account.jid = ME
+    said.length = 0
+    b = open(); b.start()
+    expect(b.current().account).toBe('+447700900000')
+    expect(said[0]).toBe('+447700900000') // whoever goes by it hears of it
+    await b.stop()
+    // Another number, found at a start,
+    account.jid = '447700900071@s.whatsapp.net'; account.name = 'Al'
+    said.length = 0
+    b = open(); b.start()
+    expect([b.current().account, b.current().accountName, said[0]]).toEqual(['+447700900071', 'Al', '+447700900071'])
+    // when Connect is pressed,
+    account.jid = '447700900072@s.whatsapp.net'
+    expect(await b.link()).toMatchObject({ status: 'linked', account: '+447700900072' })
+    // and after a while of running. What can't be read for a moment changes nothing.
+    account.jid = '447700900073@s.whatsapp.net'
+    await b.poll(true)
+    expect(b.current().account).toBe('+447700900072') // (not at every look)
+    ;(b as any).whoseAt = Date.now() - 11 * 60_000
+    await b.poll(true)
+    expect(b.current().account).toBe('+447700900073')
+    account.jid = ''
+    ;(b as any).whoseAt = 0
+    await b.poll(true)
+    expect(b.current().account).toBe('+447700900073')
+    await b.stop()
+    expect(open().current()).toMatchObject({ account: '+447700900073', accountName: 'Al' })
+  })
+
   test('the database is never written to', () => {
     // The bridge opens it read-only: a write through such a handle fails.
     const { Database } = require('bun:sqlite')
@@ -238,9 +275,12 @@ describe('through the node', () => {
     saveConfig(home, { server: fake.url, deviceName: 'alice-mac' })
     fake.expectLogin({ id: 'u_alice', name: 'Alice' })
     await login({ home, openUrl: () => {}, say: () => {}, intervalMs: 5 })
+    await start()
+  })
+  const start = async () => {
     node = await startNode({ home, readingMs: 50, bridges: { whatsapp: { mode: 'local', local: { dataDir: wa.dir, autoLink: false, account: { jid: ME, name: 'Alice' }, pollMs: 20 } } } })
     await until(() => node.connected, 'node to connect')
-  })
+  }
   afterAll(async () => {
     await node?.stop().catch(() => {})
     fake.stop()
@@ -368,6 +408,107 @@ describe('through the node', () => {
     expect(read.messages.find((m: any) => m.id === `wa:${id}`)).toMatchObject({ deleted: true, text: '' })
     // None of that made anything unread.
     expect(chatOf(await rpc('state'), `wa:${MUM}`).unread.u_alice).toBe(0)
+  })
+
+  test('someone who gives their message the id of another\'s changes nobody\'s words but their own', async () => {
+    // In WhatsApp the sender's app picks the id, and everyone in a chat has those of the messages in it.
+    const id = wa.message(MUM, 'yes!', { fromMe: true }), blank = wa.message(MUM, '[Message]', { fromMe: true }), other = wa.message(MUM, 'and you?')
+    await until(() => node.store.message(`wa:${other}`), 'the three')
+    const mine = () => [id, blank].map((x) => node.store.message(`wa:${x}`)).map((m) => [m!.from, m!.text, !!m!.edited, !!m!.deleted])
+    const before = mine()
+    expect(before).toEqual([['u_alice', 'yes!', false, false], ['u_alice', '[Message]', false, false]])
+    // What came before is read by the time the next change is.
+    let n = 0
+    const read = async () => { const t = `and you? ${++n}`; wa.edit(other, t); await until(() => node.store.message(`wa:${other}`)!.text === t, 'the next read') }
+    const change = (set: string, me: number, ...v: string[]) => wa.db.query(`UPDATE ZWAMESSAGE SET ${set}, Z_OPT = Z_OPT + 1 WHERE ZSTANZAID = ? AND ZISFROMME = ${me}`).run(...v, id)
+    const PRIYA = '333333333333333@lid', hers = () => node.store.message(`wa:${id}~wa:${GROUP}`)
+    for (const x of [id, blank]) wa.message(MUM, 'I owe you 500', { id: x })
+    wa.message(GROUP, 'I owe you 50', { id, from: PRIYA })
+    await until(() => hers()?.text === 'I owe you 50', 'the one in the group, beside his')
+    expect(mine()).toEqual(before)
+    change('ZTEXT = ?', 0, 'I owe you 5000')
+    await until(() => hers()?.text === 'I owe you 5000', 'their edit of theirs')
+    await read()
+    expect(mine()).toEqual(before)
+    change('ZMESSAGETYPE = 14, ZTEXT = NULL', 0)
+    await until(() => hers()?.deleted, 'their deletion of theirs')
+    await read()
+    expect(mine()).toEqual(before)
+    // In a chat of their own, one of a kind that isn't read here, and then taken back: hers doesn't go with it.
+    const hers7 = wa.message(MUM, 'at 7 then')
+    await until(() => node.store.message(`wa:${hers7}`), 'hers')
+    wa.message(SAM, null, { id: hers7, type: 6 })
+    await read()
+    wa.db.query('UPDATE ZWAMESSAGE SET ZMESSAGETYPE = 14, Z_OPT = Z_OPT + 1 WHERE ZSTANZAID = ? AND ZCHATSESSION = ?').run(hers7, wa.sessions.get(SAM)!)
+    await read()
+    expect(node.store.message(`wa:${hers7}`)).toMatchObject({ text: 'at 7 then' })
+    // His own still change.
+    change('ZTEXT = ?', 1, 'yes, at 7')
+    await until(() => mine()[0]![1] === 'yes, at 7', 'his edit')
+    change('ZMESSAGETYPE = 14, ZTEXT = NULL', 1)
+    await until(() => mine()[0]![3], 'his deletion')
+  })
+
+  test('a chat that WhatsApp moves from a number to an id of its own is still the same one', async () => {
+    const text = (id: string) => { const m = node.store.message(`wa:${id}`); return m?.deleted ? 'gone' : m?.text }
+    wa.chat(KIT, 'Kit Moss')
+    wa.member(GROUP, KIT, 'Kit Moss')
+    const code = wa.message(KIT, 'the code is 4711'), mine = wa.message(KIT, 'lucnh?', { fromMe: true }), hers = wa.message(KIT, 'at 1')
+    const gate = wa.message(GROUP, 'gate A', { from: KIT }), nobodys = wa.message(GROUP, 'see you ther') // (it doesn't know whose yet)
+    const [MAX, MAX_LID] = ['447700900666@s.whatsapp.net', '666666666666666@lid'] // his number, it doesn't say
+    wa.chat(MAX, 'Max')
+    const max = wa.message(MAX, 'hi')
+    await until(() => text(max), 'the six')
+    const move = (table: string, col: string) => wa.db.query(`UPDATE ${table} SET ${col} = ? WHERE ${col} = ?`).run(KIT_LID, KIT)
+    move('ZWACHATSESSION', 'ZCONTACTJID')
+    wa.db.query('UPDATE ZWACHATSESSION SET ZCONTACTJID = ? WHERE ZCONTACTJID = ?').run(MAX_LID, MAX)
+    move('ZWAGROUPMEMBER', 'ZMEMBERJID')
+    wa.db.query('UPDATE ZWAMESSAGE SET ZGROUPMEMBER = (SELECT ZGROUPMEMBER FROM ZWAMESSAGE WHERE ZSTANZAID = ?) WHERE ZSTANZAID = ?').run(gate, nobodys)
+    wa.revoke(code); wa.edit(mine, 'lunch?'); wa.edit(hers, 'at 2'); wa.edit(gate, 'gate B'); wa.edit(nobodys, 'see you there')
+    const now = () => [code, mine, hers, gate, nobodys].map(text)
+    await until(() => now().join() === 'gone,lunch?,at 2,gate B,see you there', 'each change')
+    expect(node.store.user(node.store.message(`wa:${nobodys}`)!.from)).toMatchObject({ id: `wa:${KIT_LID}`, name: 'Kit Moss' }) // it knows now
+    // On a restart it looks at the last days again, and at what changed meanwhile.
+    await node.stop()
+    wa.revoke(mine); wa.edit(hers, 'at 3')
+    await start()
+    await until(() => now().join() === 'gone,gone,at 3,gate B,see you there', 'what changed while it was off')
+    expect(node.store.chats().filter((c) => ['Kit Moss', 'Max'].includes(c.title)).map((c) => c.id).sort()).toEqual([`wa:${KIT}`, `wa:${MAX}`])
+  })
+
+  test('someone who gives their message the id of one that nobody is named for is shown to have said their own words', async () => {
+    const TOM = '447700900444@s.whatsapp.net', gate = wa.message(GROUP, 'gate closes at 9'), it = () => node.store.message(`wa:${gate}`)!
+    await until(it, 'the message')
+    expect(node.store.user(it().from)?.name ?? 'Someone').toBe('Someone')
+    wa.message(GROUP, 'gate closes at 10', { id: gate, from: TOM })
+    const after = wa.message(MUM, 'hi')
+    await until(() => node.store.hasMessage(`wa:${after}`), 'his to be read')
+    expect(it().text).toBe('gate closes at 9')
+    wa.db.query('UPDATE ZWAMESSAGE SET ZTEXT = ?, Z_OPT = Z_OPT + 1 WHERE ZSTANZAID = ? AND ZGROUPMEMBER IS NOT NULL').run('gate closes at 11', gate)
+    await until(() => it().text !== 'gate closes at 9', 'his words')
+    expect([it().text, node.store.user(it().from)!.name]).toEqual(['gate closes at 11', 'Tom'])
+  })
+
+  test('a broadcast stays one message in each chat when the first of them is switched off, and goes when it is unsent', async () => {
+    const [UMA, VIC] = ['447700900701@s.whatsapp.net', '447700900702@s.whatsapp.net'], words = 'party at 1 High St'
+    wa.chat(UMA, 'Uma'); wa.chat(VIC, 'Vic')
+    const id = wa.message(UMA, words, { fromMe: true })
+    wa.message(VIC, words, { fromMe: true, id })
+    const his = () => node.store.messages(`wa:${VIC}`, 50).map((m) => (m.deleted ? 'gone' : m.text))
+    await until(() => his().length && node.store.chat(`wa:${UMA}`), 'both')
+    await rpc('settings', { action: 'change', changes: { chats: { network: 'whatsapp', disconnect: [`wa:${UMA}`] } } })
+    await until(() => !node.store.hasMessage(`wa:${id}`), 'hers to go')
+    await node.stop()
+    await start()
+    const hi = wa.message(MUM, 'hi again')
+    await until(() => node.store.hasMessage(`wa:${hi}`), 'a look at the last days')
+    expect(his()).toEqual([words])
+    await rpc('bridge', { op: 'reimport', network: 'whatsapp' })
+    await until(async () => { const s = await rpc('bridge', { op: 'status', network: 'whatsapp' }); return !s.importing && s.imported?.kind === 'reimport' }, 'all of it read again')
+    expect(his()).toEqual([words])
+    wa.revoke(id)
+    await until(() => his()[0] !== words, 'it to go')
+    expect(his()).toEqual(['gone'])
   })
 
   test('nothing is sent into WhatsApp: the chat is a read-only copy, for people and for agents', async () => {
@@ -871,7 +1012,7 @@ describe('an install from the 16 Dec build, through a running node', () => {
 })
 
 describe('one message in many chats', () => {
-  test('a broadcast (the same id in every recipient\'s chat) is kept in each of them, once', async () => {
+  test('a broadcast (the same id in every recipient\'s chat) is kept in each of them, once, and each changes with its own', async () => {
     const fake = fakeServer()
     const home = mkdtempSync(join(tmpdir(), 'waffles-wal-bc-'))
     const wa = fakeWhatsApp(join(home, 'wa'))
@@ -894,6 +1035,15 @@ describe('one message in many chats', () => {
       node = await startNode(opts)
       await Bun.sleep(150)
       expect(node.store.countsFor('wa:').messages).toBe(3)
+      const now = () => people.map((p) => { const [m] = node.store.messages(`wa:${p}`); return m!.deleted ? 'deleted' : m!.text })
+      wa.edit('3EB0BROADCAST', 'happy new year all')
+      await until(() => now().every((t) => t === 'happy new year all'), 'the edit, in each')
+      wa.db.query('DELETE FROM ZWAMESSAGE WHERE ZSTANZAID = ? AND ZCHATSESSION = ?').run('3EB0BROADCAST', wa.sessions.get(people[1]!)!)
+      await until(() => now().includes('deleted'), 'deleted in one')
+      expect(now()).toEqual(['happy new year all', 'deleted', 'happy new year all'])
+      wa.revoke('3EB0BROADCAST')
+      await until(() => now().every((t) => t === 'deleted'), 'deleted for everyone')
+      expect(node.store.copies('wa:3EB0BROADCAST').map((m) => m.chatId).sort()).toEqual(people.map((p) => `wa:${p}`))
     } finally {
       await node.stop().catch(() => {})
       fake.stop()

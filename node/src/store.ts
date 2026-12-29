@@ -55,6 +55,12 @@ export function openStore(home: string) {
   const q = {
     kvGet: db.query<{ value: string }, [string]>('select value from kv where key = ?'),
     kvSet: db.query('insert into kv (key, value) values (?, ?) on conflict(key) do update set value = excluded.value'),
+    kvDel: db.query('delete from kv where key = ?'),
+    kvFrom: db.query<{ key: string; value: string }, [string, string]>('select key, value from kv where key >= ? and key < ? order by key'),
+    // Messages holding exactly these words, since a time (instr: % and _ mean themselves), the newest chats only: chat by chat, along the index.
+    saying: db.query<{ json: string }, [number, string]>('select m.json from chats c cross join messages m on m.chat_id = c.id where c.last_ts >= ?1 and m.ts >= ?1 and instr(m.json, ?2) > 0 order by m.ts limit 200'),
+    people: db.query<{ json: string }, []>("select json from users where instr(id, ':') = 0"),
+    userWith: db.query<{ json: string }, [string, string]>('select json from users where id like ? and instr(json, ?) > 0'),
     user: db.query<{ json: string }, [string]>('select json from users where id = ?'),
     users: db.query<{ json: string }, []>('select json from users'),
     putUser: db.query('insert into users (id, json) values (?, ?) on conflict(id) do update set json = excluded.json'),
@@ -81,8 +87,11 @@ export function openStore(home: string) {
     forgetChatAssists: db.query('delete from assists where chat_id = ?'),
     forgetUser: db.query('delete from users where id = ?'),
     forgetChatEvents: db.query("delete from events where json like ? escape '!'"),
+    forgetAsks: db.query(`delete from events where json like '{"type":"requests"%' and json like ? escape '!'`), // (./requests.ts)
+    forgetGone: db.query(`delete from events where json like '{"type":"user"%' and json_extract(json, '$.user.id') not in (select id from users)`),
     putChat: db.query('insert into chats (id, json, last_ts) values (?, ?, ?) on conflict(id) do update set json = excluded.json, last_ts = max(chats.last_ts, excluded.last_ts)'),
     msg: db.query<{ json: string }, [string]>('select json from messages where id = ?'),
+    copies: db.query<{ json: string }, [string, string, string]>('select json from messages where id = ?1 or (id > ?2 and id < ?3)'),
     putMsg: db.query('insert into messages (id, chat_id, ts, json) values (?, ?, ?, ?) on conflict(id) do update set json = excluded.json'),
     recent: db.query<{ json: string }, [string, number]>('select json from (select json, ts, rowid as r from messages where chat_id = ? order by ts desc, rowid desc limit ?) order by ts asc, r asc'),
     assist: db.query<{ json: string }, [string]>('select json from assists where id = ?'),
@@ -114,10 +123,17 @@ export function openStore(home: string) {
     db,
     get: (key: string) => q.kvGet.get(key)?.value,
     set: (key: string, value: string) => void q.kvSet.run(key, value),
+    del: (key: string) => void q.kvDel.run(key),
+    // Every pair whose key starts with `prefix`.
+    keys: (prefix: string) => q.kvFrom.all(prefix, `${prefix}\uffff`),
 
     user: (id: string): Json | undefined => parse(q.user.get(id)),
     users: (): Json[] => q.users.all().map(parse),
+    // The ones on Waffles. People from other apps can number tens of thousands; their ids have a network in front ("wa:…").
+    people: (): Json[] => q.people.all().map(parse),
     putUser: (u: Json) => void q.putUser.run(u.id, JSON.stringify(u)),
+    // People on a network with this handle ("+447700900123").
+    usersWithHandle: (prefix: string, handle: string): Json[] => q.userWith.all(`${prefix}%`, `"handle":${JSON.stringify(handle)}`).map(parse),
 
     chat: (id: string): Json | undefined => parse(q.chat.get(id)),
     chats: (): Json[] => q.chats.all().map(parse),
@@ -126,6 +142,8 @@ export function openStore(home: string) {
     putChat: (c: Json, lastTs = 0) => void q.putChat.run(c.id, JSON.stringify(c), lastTs),
 
     message: (id: string): Json | undefined => parse(q.msg.get(id)),
+    // It in each chat that has it: a WhatsApp broadcast is in several under one id, to which the later ones add the chat (node.ts, take).
+    copies: (id: string): Json[] => q.copies.all(id, `${id}~`, `${id}~\uffff`).map(parse),
     messages: (chatId: string, limit = 200): Json[] => q.recent.all(chatId, limit).map(parse),
     putMessage: (m: Json) => void q.putMsg.run(m.id, m.chatId, m.ts, JSON.stringify(m)),
     hasMessage: (id: string): boolean => !!q.hasMsg.get(id),
@@ -136,6 +154,9 @@ export function openStore(home: string) {
     // The `limit` messages from a time on, or just newer than a message, oldest first.
     messagesAfter: (chatId: string, at: number | Place, limit = 100): Json[] => { const p = asPlace(at); return q.after.all(chatId, p.ts, p.row, limit).map(parse) },
     placeOf: (id: string): Place | undefined => q.place.get(id) ?? undefined,
+    // Messages with these words in them since a time, oldest first (at most 200).
+    // In their own words: not in the title of a page they link to, or the name of a file.
+    messagesSaying: (words: string, since: number): Json[] => q.saying.all(since, JSON.stringify(words).slice(1, -1)).map(parse).filter((m) => String(m.text ?? '').includes(words)),
     // How many messages a chat has since `from`, and when the first and last were.
     span: (chatId: string, from = 0) => { const s = q.span.get(chatId, from); return { messages: s?.n ?? 0, first: s?.first ?? 0, last: s?.last ?? 0 } },
     countMessages: (chatId: string): number => q.countIn.get(chatId)?.n ?? 0,
@@ -145,12 +166,13 @@ export function openStore(home: string) {
     // the events that carried them (email, when the person switches it off).
     forgetPrefix: (prefix: string) => db.transaction(() => {
       q.forgetMsgs.run(`${prefix}%`); q.forgetChats.run(`${prefix}%`); q.forgetUsers.run(`${prefix}%`); q.forgetAssists.run(`${prefix}%`)
-      q.forgetEvents.run(`%"chatId":"${prefix}%`)
+      q.forgetEvents.run(`%"chatId":"${prefix}%`); q.forgetAsks.run(`%${prefix}%`); q.forgetGone.run()
     })(),
     // One chat and everything of it (a group the person disconnected), by its exact id.
     forgetChat: (id: string) => db.transaction(() => {
+      const quoted = JSON.stringify(id).replace(/[!%_]/g, (c) => `!${c}`)
       q.forgetChatMsgs.run(id); q.forgetChat.run(id); q.forgetChatAssists.run(id)
-      q.forgetChatEvents.run(`%"chatId":${JSON.stringify(id).replace(/[!%_]/g, (c) => `!${c}`)}%`)
+      q.forgetChatEvents.run(`%"chatId":${quoted}%`); q.forgetAsks.run(`%${quoted.slice(1)}%`); q.forgetGone.run()
     })(),
     forgetUser: (id: string) => void q.forgetUser.run(id),
     // Many writes as one: all of them land, or none. Far faster than one commit each.

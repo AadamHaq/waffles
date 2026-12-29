@@ -343,10 +343,10 @@ describe('on a node, with a real exchange between two agents', () => {
 
   test("the strip finds the open chat and the live exchange with that person's agent; asking changes nothing and sends nothing", async () => {
     const chat = ((await node.call('state', {})) as any).chats.find((c: any) => c.title === 'Priya Shah')
-    // Before Priya verified her number: her WhatsApp chat is just a chat. Nothing going on.
+    // Before we know Priya's number: her WhatsApp chat is just a chat. Nothing going on.
     expect((await rpc('overlay', { app: 'whatsapp', header: 'Priya Shah' })).result).toMatchObject({ chat: { id: chat.id }, linked: null, live: false, items: [] })
-    // Priya verified her number on Waffles (the flywheel): her WhatsApp chat is her.
-    node.store.set('wa_chat:u_priya', chat.id)
+    // An invite sent there was taken by her: her WhatsApp chat is her.
+    node.store.set('chat_of:u_priya:whatsapp', chat.id)
     const dm = dmId(ALEX.id, PRIYA_U.id)
     // Alex's agent answers, but not before the test says so: the exchange is happening now.
     const gate = new Promise<void>((r) => { release = r })

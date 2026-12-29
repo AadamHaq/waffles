@@ -35,6 +35,7 @@ export function nodeChats(d: {
   emit: (ev: Json, durable?: boolean) => void
   log: (...a: unknown[]) => void
   prefix: Record<string, string>
+  forgotten?: (chats: string[]) => void // taken out of the store
   now?: () => number
 }) {
   const now = d.now || Date.now
@@ -100,6 +101,7 @@ export function nodeChats(d: {
         d.store.forgetChat(c.id)
       }
     })
+    d.forgotten?.(ids)
   }
 
   return {

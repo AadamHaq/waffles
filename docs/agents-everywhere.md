@@ -103,7 +103,9 @@ Tools exposed by `node/src/mcp.ts` include the following.
 | `waffles_fetch_file` | `msgId` | Open a file someone sent, or a photo in a WhatsApp chat (a message with `photo: true`; read from WhatsApp's own files, no copy saved). Refused in a chat switched off for your AI. A sent file is saved under `~/.waffles/files`; pictures come back as images the model can see, small text files as text. |
 | `waffles_propose` | `chat`, `label`, `action`, `payload` (`{kind: text \| link \| file \| event, ...}`), `msgId?`, `detail?` | Suggest something for the user to approve in the sidebar. Nothing is sent until they tap it. The model can't approve its own suggestion. |
 | `waffles_contacts` | none | Who the user can message, who's online, and the user's tier for each. |
-| `waffles_invite` | none | An invite link for the user to send to someone new. |
+| `waffles_invite` | `tier`, `email?`, `chat?`, `for?` (`person` or `group`), `name?`, `days?`, `confirm?`, `take_back?` | Invite someone. With `email` they're asked in their own app; without, a link for the user to send, which only works for the person it is sent to. `tier` is the user's to say. An email or a group link reaches people at once, and `take_back` ends an invite for good, so those need `confirm`: the user's word for it. |
+| `waffles_requests` | `id?`, `yes?`, `confirm?` | Who is waiting for the user's yes or no, and answering for them once they've said so. `id` alone says what that one is about. It can be an invite link they were given, or a chat that isn't with the contact it counts as ([permissions](permissions.md#who-can-reach-you)). |
+| `waffles_account` | `action`, `name?`, `id?`, `page?`, `confirm?` | What the website's account page does: their name, their computers, who they are to contacts, their Waffles groups. `open` opens a page only they can use. |
 | `waffles_sign_in` | none | Local only: the link to link this machine, if it isn't yet. |
 
 `chat` takes a chat id, or a contact's name or email.

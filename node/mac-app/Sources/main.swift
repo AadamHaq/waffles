@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
   private var statusItem: NSStatusItem!
   private let node = NodeSupervisor()
   private let updater = Updater()
+  private let requests = Requests()
   private var permissions: PermissionController!
   private var main: MainWindowController?
   private var overlay: OverlayController?
@@ -102,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     menu.autoenablesItems = false
     statusItem.menu = menu
 
+    requests.start { [weak self] in self?.showRequests() }
     permissions.onChange = { [weak self] in self?.refresh() }
     node.onChange = { [weak self] in self?.refresh() }
     updater.onChange = { [weak self] in self?.refresh() }
@@ -300,6 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     defer { offerConnector(); main?.showDesktop(desktopState()) }
     if case .failed = updater.phase { main?.endUpdating() }
     main?.update(node: node)
+    requests.tell((node.status?["requests"] as? [String: Any])?["latest"] as? [String: Any], inFront: main?.window.isKeyWindow == true)
     statusItem.button?.image = Brand.menuBarIcon(hollowDot: node.state != .running)
     statusItem.button?.appearsDisabled = node.state == .paused
 
@@ -398,6 +401,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     return out
   }
 
+  // Who is waiting for the person's answer (node `requests`): the menu counts them, and the latest is said
+  // once as a notification (Requests.swift).
+  private var requestCount: Int { (node.status?["requests"] as? [String: Any])?["count"] as? Int ?? 0 }
+  @objc func showRequests() {
+    showWindow()
+    main?.showRequests()
+  }
+
   // The always-on agent (node `agent` / `waffles agent`), from the node's status.
   private var agent: [String: Any]? { node.status?["agent"] as? [String: Any] }
 
@@ -435,6 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     add("Open Waffles", #selector(showWindow), key: "o")
     // In December and January (node/src/wrapped.ts, inSeason).
     if [12, 1].contains(Calendar(identifier: .gregorian).component(.month, from: Date())) { add("Your Year on WhatsApp…", #selector(showYear), enabled: node.state == .running) }
+    if node.state == .running, requestCount > 0 { add("\(requestCount) Waiting for Your Answer…", #selector(showRequests)) }
     if let a = agent, node.state == .running {
       let digest = a["digest"] as? Int ?? 0
       if digest > 0 { add("Your Agent Picked Up \(digest) Thing\(digest == 1 ? "" : "s")…", #selector(showWindow)) }
