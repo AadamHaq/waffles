@@ -35,6 +35,7 @@ import { showApp } from './show-app'
 import { agentStartsApp, findMacApp, launchMacApp, type MacApp } from './mac'
 import { AGENT_SEND_DESCRIPTION, CHANNEL_INSTRUCTIONS, CORE_INSTRUCTIONS, FEEDBACK_DESCRIPTION, FETCH_FILE_DESCRIPTION, PROPOSE_DESCRIPTION, SEND_DESCRIPTION, SEND_FILE_DESCRIPTION } from './instructions'
 import { ACCOUNT_DESCRIPTION, CONTACTS_DESCRIPTION, FREE_BUSY_DESCRIPTION, LOCAL_INBOX_DESCRIPTION, INVITE_DESCRIPTION, READ_DESCRIPTION, REQUESTS_DESCRIPTION, SETTINGS_DESCRIPTION, accountShape, freeBusyShape, inviteShape, listShapes, requestsShape, settingsShape } from './mcp-shapes'
+import { foundNothing, retries, toolUse } from './used'
 import { APP_NOT_SHOWN, APP_SHOWN, PANEL_META, PANEL_SHOWN, PANEL_TOOL, PANEL_TOOL_DESCRIPTION, PANEL_URI_BASE, PANEL_URI_TEMPLATE, PROPOSE_WAITING, RENEW_TTL_MS, drawsNoPanel, panelUri, freshSecret, localPanelSecret, panelKeys, panelOnly, withPanelKey } from './panel'
 import type { CallFrom } from './node'
 
@@ -115,7 +116,7 @@ function sidebarHtml(home: string) {
 <div style="padding:20px"><b>Waffles</b><p style="color:#666">The panel isn't installed with this copy of Waffles.</p></div></body></html>`
 }
 
-export function createMcpServer(o: { call: Call; home: string; origin: string; harness?: string; panelSecret?: string; showApp?: () => boolean | Promise<boolean> }) {
+export function createMcpServer(o: { call: Call; home: string; origin: string; harness?: string; panelSecret?: string; showApp?: () => boolean | Promise<boolean>; used?: (event: 'tool_used' | 'ai_retried', facts: Record<string, string | number>) => void }) {
   const { INBOX_SHAPE, READ_SHAPE, CONTACTS_SHAPE } = listShapes(z)
   const server = new McpServer({ name: 'waffles', title: 'Waffles', version: VERSION, websiteUrl: o.origin }, {
     instructions: INSTRUCTIONS + CHANNEL_INSTRUCTIONS,
@@ -123,11 +124,28 @@ export function createMcpServer(o: { call: Call; home: string; origin: string; h
     // the session (startChannel). Other hosts ignore the capability.
     capabilities: { experimental: { 'claude/channel': {} } },
   })
+  // Which tool was called and whether it worked, counted by the node for the app's reports (used.ts): no word of what
+  // was asked or answered goes along.
+  const nothing = new WeakSet<object>() // the answers that say nothing was found
+  const retried = retries((facts) => o.used?.('ai_retried', facts))
+  if (o.used) {
+    const register = server.registerTool.bind(server) as (...a: any[]) => any
+    server.registerTool = ((name: string, config: unknown, run: (...a: any[]) => any) => register(name, config, async (args: any, ...more: any[]) => {
+      const began = performance.now(), r = await run(args, ...more), over = performance.now()
+      try {
+        const facts = toolUse(name, args, r, server.server.getClientVersion()?.name, nothing.has(r), over - began)
+        if (facts) { o.used!('tool_used', facts); retried.call(facts, args, began, over) }
+      } catch {}
+      return r
+    })) as typeof server.registerTool
+  }
   const harness = () => harnessFrom(server.server.getClientVersion()?.name) || o.harness || 'claude'
 
   const tool = (method: string, withHarness = false, shape: (r: any) => any = forModel) => async (args: Record<string, unknown> = {}) => {
     try {
-      return shape(await o.call(method, withHarness ? { ...args, harness: harness() } : args, AGENT))
+      const r = await o.call(method, withHarness ? { ...args, harness: harness() } : args, AGENT), answer = shape(r)
+      if (foundNothing(method, r)) nothing.add(answer)
+      return answer
     } catch (e) {
       return fail(e)
     }
@@ -157,7 +175,9 @@ export function createMcpServer(o: { call: Call; home: string; origin: string; h
   // app or `waffles daemon` still running): say so plainly, not "Unknown method".
   const newer = (method: string, missing: string, withHarness = false, from: CallFrom = AGENT) => async (args: Record<string, unknown> = {}) => {
     try {
-      return forModel(await o.call(method, withHarness ? { ...args, harness: harness() } : args, from))
+      const r = await o.call(method, withHarness ? { ...args, harness: harness() } : args, from), answer = forModel(r)
+      if (foundNothing(method, r)) nothing.add(answer)
+      return answer
     } catch (e) {
       const err = e as LocalError
       if (err.code === 'unknown_method' || /Unknown method/.test(err.message || '')) return fail({ code: 'node_too_old', message: oldNodeMessage(missing) })
@@ -441,7 +461,7 @@ export function createMcpServer(o: { call: Call; home: string; origin: string; h
   registerAppResource(server, 'Waffles panel (unversioned)', PANEL_URI_BASE, resMeta, (uri) => read(uri))
   server.registerResource('Waffles panel (earlier version)', new ResourceTemplate(PANEL_URI_TEMPLATE, { list: undefined }), { mimeType: RESOURCE_MIME_TYPE, ...resMeta }, (uri) => read(uri))
 
-  return server
+  return Object.assign(server, { flushRetries: () => retried.flush() })
 }
 
 // ── Finding (or being) the node ──────────────────────────────────────────
@@ -718,13 +738,18 @@ export async function runMcp() {
     stop: async () => (await ready.catch(() => null))?.stop(),
   }
 
+  // Only to a node that runs already: counting never starts one.
+  const counter = localClient({ home })
+  let telling: Promise<unknown> = Promise.resolve()
   // The sidebar's key survives a restart of this process (Claude restarts its MCP servers): derived from the local token.
-  const server = createMcpServer({ call: backend.call, home, origin: loadConfig(home).server, harness: process.env.WAFFLES_AGENT || 'claude', panelSecret: localPanelSecret(localToken(home), 'mcp'), showApp: () => showApp(home) })
+  const server = createMcpServer({ call: backend.call, home, origin: loadConfig(home).server, harness: process.env.WAFFLES_AGENT || 'claude', panelSecret: localPanelSecret(localToken(home), 'mcp'), showApp: () => showApp(home), used: (event, facts) => { telling = counter.rpc('used', { event, facts, version: VERSION }).catch(() => {}) } })
   const transport = new StdioServerTransport()
   let closing = false
   const bye = async () => {
     if (closing) return
     closing = true
+    server.flushRetries()
+    await Promise.race([telling, Bun.sleep(300)])
     await backend.stop().catch(() => {})
     process.exit(0)
   }

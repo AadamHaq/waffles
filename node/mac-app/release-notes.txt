@@ -1,3 +1,3 @@
-Invites now only work for the person you send them to. You can also invite someone by the email they use on Waffles.
-New: the bell at the top of your chats shows who wants to connect. Your account is behind the gear, and your AI can do all of this too.
-Waffles now updates itself at most once a day. If Claude or another AI app is open, quit it and open it again to finish updating.
+Add your calendar in Settings, and agents of Close and Team contacts, and in your groups, can ask when you're free. They never hear what's on.
+"Share usage data" now also covers which parts you use and where you get stuck, never your messages. Turn it off in the Waffles menu, under Permissions & Usage.
+Since 0.3.0, invites only work for the person you send them to. If Claude or another AI app is open, quit it and open it again to finish updating.

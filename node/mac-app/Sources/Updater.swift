@@ -92,14 +92,16 @@ final class Updater {
         guard let self else { return }
         guard let data, (resp as? HTTPURLResponse)?.statusCode == 200,
               let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+          Self.failed("list")
           return self.phase = userAsked ? .failed("Couldn't reach \(URL(string: AppConfig.server)?.host ?? "the server") to look for updates.") : .idle
         }
         let build = (m["build"] as? NSNumber)?.intValue ?? 0
         let version = m["version"] as? String ?? "?"
         guard build > AppConfig.build else { return self.phase = .upToDate }
-        if let min = m["minOS"] as? String, !Self.osAtLeast(min) { return self.phase = .failed("Waffles \(version) needs macOS \(min) or later.") }
+        Reports.send("update_found")
+        if let min = m["minOS"] as? String, !Self.osAtLeast(min) { Self.failed("system"); return self.phase = .failed("Waffles \(version) needs macOS \(min) or later.") }
         guard let a = m[AppConfig.arch] as? [String: Any], let file = a["file"] as? String, let sha = a["sha256"] as? String,
-              let url = URL(string: file, relativeTo: URL(string: base)) else { return self.phase = .failed("The update list has nothing for this Mac.") }
+              let url = URL(string: file, relativeTo: URL(string: base)) else { Self.failed("list"); return self.phase = .failed("The update list has nothing for this Mac.") }
         self.stagedNotes = UpdateNote.clean((m["notes"] as? [Any])?.compactMap { $0 as? String } ?? [])
         self.stagedName = m["name"] as? String
         // The same version number again (a rebuild): name the build, so "Restart to Update to 0.2.0" isn't a riddle.
@@ -113,8 +115,8 @@ final class Updater {
     phase = .downloading(version)
     session.downloadTask(with: url) { [weak self] tmp, resp, err in
       guard let self else { return }
-      func fail(_ why: String) { DispatchQueue.main.async { AppConfig.log("update:", why); self.phase = .failed(why) } }
-      guard let tmp, (resp as? HTTPURLResponse)?.statusCode == 200 else { return fail("The update didn't download (\(err?.localizedDescription ?? "the server said no")).") }
+      func fail(_ why: String, _ step: String) { DispatchQueue.main.async { AppConfig.log("update:", why); Self.failed(step); self.phase = .failed(why) } }
+      guard let tmp, (resp as? HTTPURLResponse)?.statusCode == 200 else { return fail("The update didn't download (\(err?.localizedDescription ?? "the server said no")).", "download") }
       do {
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("Waffles-update-\(build)-\(getpid())")
         try? FileManager.default.removeItem(at: work)
@@ -122,11 +124,11 @@ final class Updater {
         let zip = work.appendingPathComponent("Waffles.zip")
         try FileManager.default.moveItem(at: tmp, to: zip)
         let attrs = try FileManager.default.attributesOfItem(atPath: zip.path)
-        if let size, (attrs[.size] as? NSNumber)?.intValue != size { return fail("The update is the wrong size; not installing it.") }
-        guard try Self.sha256(of: zip) == sha256 else { return fail("The update doesn't match its checksum; not installing it.") }
-        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path]) == 0 else { return fail("The update couldn't be unpacked.") }
+        if let size, (attrs[.size] as? NSNumber)?.intValue != size { return fail("The update is the wrong size; not installing it.", "size") }
+        guard try Self.sha256(of: zip) == sha256 else { return fail("The update doesn't match its checksum; not installing it.", "checksum") }
+        guard Self.run("/usr/bin/ditto", ["-x", "-k", zip.path, work.path]) == 0 else { return fail("The update couldn't be unpacked.", "unpack") }
         let app = work.appendingPathComponent("Waffles.app")
-        if let why = Self.whyNotOurs(app) { return fail(why) }
+        if let why = Self.whyNotOurs(app) { return fail(why, "signature") }
         DispatchQueue.main.async {
           self.staged = app
           self.stagedBuild = build
@@ -134,9 +136,11 @@ final class Updater {
           AppConfig.log("update: \(version.hasSuffix("(\(build))") ? version : "\(version) (\(build))") is downloaded and checked")
           if self.installWhenReady { self.install() } else { self.applyIfQuiet() }
         }
-      } catch { fail("The update couldn't be prepared: \(error.localizedDescription)") }
+      } catch { fail("The update couldn't be prepared: \(error.localizedDescription)", "disk") }
     }.resume()
   }
+
+  private static func failed(_ step: String) { Reports.send("update_failed", ["why": step]) }
 
   // Swap the bundle where it stands and start again.
   func install() {
@@ -169,6 +173,7 @@ final class Updater {
     } catch {
       try? fm.removeItem(at: incoming)
       AppConfig.log("update: couldn't replace the app:", error.localizedDescription)
+      Self.failed("replace")
       installing = false
       phase = .failed("Waffles \(version) is ready, but this Mac wouldn't let the app be replaced. Run the install command again to update.")
       return

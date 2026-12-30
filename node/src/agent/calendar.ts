@@ -1,86 +1,72 @@
 // Free/busy from an iCalendar (.ics) file or link the owner chose
 // (`waffles agent calendar <path-or-url>`; Google Calendar's "secret address in
 // iCal format" works). Only times leave this file: never titles, places or
-// people. One-off events only: repeating events (RRULE) are not expanded yet,
-// and the answer says so.
+// people. Reading the format, repeating events and time zones: ics.ts.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { type Busy, type Calendar, parseIcs } from './ics'
 
-export type Busy = { start: number; end: number }
-
-// "20261218T150000Z", "20261218T150000" (local or TZID: taken as local), "20261218" (all day).
-function parseIcsTime(v: string): number | null {
-  const m = v.trim().match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?(Z)?)?$/)
-  if (!m) return null
-  const [, y, mo, d, h = '0', mi = '0', s = '0', z] = m
-  return z ? Date.UTC(+y, +mo - 1, +d, +h, +mi, +s) : new Date(+y, +mo - 1, +d, +h, +mi, +s).getTime()
-}
-
-export function parseIcs(text: string): { busy: Busy[]; recurring: number } {
-  const lines = text.replace(/\r?\n[ \t]/g, '').split(/\r?\n/) // unfold
-  const busy: Busy[] = []
-  let cur: { start?: number; end?: number; transparent?: boolean; rrule?: boolean; cancelled?: boolean } | null = null
-  let recurring = 0
-  for (const line of lines) {
-    if (line === 'BEGIN:VEVENT') { cur = {}; continue }
-    if (line === 'END:VEVENT') {
-      if (cur?.rrule) recurring++
-      else if (cur?.start && !cur.transparent && !cur.cancelled) busy.push({ start: cur.start, end: cur.end && cur.end > cur.start ? cur.end : cur.start + 3600_000 })
-      cur = null
-      continue
-    }
-    if (!cur) continue
-    const i = line.indexOf(':')
-    if (i < 0) continue
-    const key = line.slice(0, i).split(';')[0].toUpperCase()
-    const val = line.slice(i + 1)
-    if (key === 'DTSTART') cur.start = parseIcsTime(val) ?? undefined
-    else if (key === 'DTEND') cur.end = parseIcsTime(val) ?? undefined
-    else if (key === 'TRANSP' && val.trim() === 'TRANSPARENT') cur.transparent = true
-    else if (key === 'STATUS' && val.trim() === 'CANCELLED') cur.cancelled = true
-    else if (key === 'RRULE') cur.rrule = true
-  }
-  return { busy: busy.sort((a, b) => a.start - b.start), recurring }
-}
-
-const fmtDay = (t: number) => new Date(t).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
+// "Mon 12 Oct": some versions of Bun write "Mon, 12 Oct".
+const fmtDay = (t: number) => new Date(t).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '')
 const fmtTime = (t: number) => new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })
 
-// Busy blocks in the next `days`, merged, as lines a model can read.
-export function freeBusyText(busy: Busy[], o: { now: number; days?: number; workHours: { start: number; end: number }; recurring?: number }): string {
-  const until = o.now + (o.days ?? 7) * 86400_000
+const dayAfter = (d: number) => { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() + 1); return x.getTime() }
+// What is taken in one day (from its midnight, or from now), merged: "10:00–11:30", or "all day".
+function takenOn(busy: Busy[], day: number, from: number, to = Infinity): string[] {
+  const end = dayAfter(day)
   const merged: Busy[] = []
-  for (const b of busy.filter((x) => x.end > o.now && x.start < until)) {
-    const last = merged.at(-1)
-    if (last && b.start <= last.end) last.end = Math.max(last.end, b.end)
-    else merged.push({ ...b })
+  for (const b of busy) {
+    if (b.end <= Math.max(day, from) || b.start >= Math.min(end, to)) continue
+    const last = merged.at(-1), start = Math.max(b.start, day), stop = Math.min(b.end, end)
+    if (last && start <= last.end) last.end = Math.max(last.end, stop)
+    else merged.push({ start, end: stop })
   }
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
-  const lines = merged.map((b) => `- busy ${fmtDay(b.start)} ${fmtTime(b.start)}–${fmtTime(b.end)}`)
+  return merged.map((b) => (b.start === day && b.end === end ? 'all day' : `${fmtTime(b.start)}–${b.end === end ? '24:00' : fmtTime(b.end)}`))
+}
+// Said with the times whenever something in the calendar couldn't be worked out.
+const unsureNote = (n?: number) => (n ? `IMPORTANT: ${n === 1 ? '1 entry' : `${n} entries`} in this calendar couldn't be worked out and may clash with any time that looks free here. Never say a time is free for certain: say it looks free but the calendar couldn't be read in full, so it needs checking. The owner doesn't know this either: suggest no reply for them that accepts or offers a time, unless it says they still have to check.` : '')
+
+type Shown = { now: number; workHours: { start: number; end: number }; unsure?: number }
+const heading = (o: Shown) => `Times are ${Intl.DateTimeFormat().resolvedOptions().timeZone}. Working hours ${String(o.workHours.start).padStart(2, '0')}:00–${String(o.workHours.end).padStart(2, '0')}:00 on weekdays`
+
+// Busy blocks in the next `days`, merged, a line for each day's, that a model can read.
+export function freeBusyText(busy: Busy[], o: Shown & { days?: number }): string {
+  const n = o.days ?? 7
+  const until = o.now + n * 86400_000
+  const lines: string[] = []
+  const today = new Date(o.now); today.setHours(0, 0, 0, 0)
+  for (let d = today.getTime(); d < until; d = dayAfter(d)) for (const t of takenOn(busy, d, o.now, until)) lines.push(`- busy ${fmtDay(d)} ${t}`)
+  const rest = o.unsure ? 'looks free' : 'is free'
   return [
-    `Times are ${tz}. Working hours ${String(o.workHours.start).padStart(2, '0')}:00–${String(o.workHours.end).padStart(2, '0')}:00 on weekdays; outside those, assume not free for work things.`,
-    lines.length ? `Busy in the next ${o.days ?? 7} days (everything else in working hours is free):\n${lines.join('\n')}` : `Nothing in the calendar for the next ${o.days ?? 7} days: free in working hours.`,
-    o.recurring ? `(${o.recurring} repeating event(s) are not shown; say times are "probably" free.)` : '',
+    `${heading(o)}; outside those, assume not free for work things.`,
+    lines.length ? `Busy in the next ${n} days (everything else in working hours ${rest}):\n${lines.join('\n')}` : `Nothing ${o.unsure ? 'else ' : ''}in the calendar for the next ${n} days: ${o.unsure ? 'looks ' : ''}free in working hours.`,
+    unsureNote(o.unsure),
   ].filter(Boolean).join('\n')
 }
 
-// Read the owner's calendar: a path, or an http(s) link (cached for ten minutes).
+// Read the owner's calendar for the next `days`: a path, or an http(s) link (cached for ten minutes).
+// Null: it couldn't be read, or isn't a calendar.
+const MOST_BYTES = 40_000_000
 let cache: { src: string; at: number; text: string } | null = null
-export async function loadCalendar(src: string | undefined, now = Date.now()): Promise<{ busy: Busy[]; recurring: number } | null> {
+export async function loadCalendar(src: string | undefined, now = Date.now(), days = 8): Promise<Calendar | null> {
   if (!src) return null
   try {
     let text: string
     if (cache && cache.src === src && now - cache.at < 10 * 60_000) text = cache.text
     else if (/^https?:\/\//.test(src)) {
       const res = await fetch(src, { signal: AbortSignal.timeout(10_000) })
-      if (!res.ok) return null
-      text = await res.text()
-      cache = { src, at: now, text }
+      if (!res.ok || !res.body) return null
+      const parts: Uint8Array[] = []
+      let size = 0
+      for await (const p of res.body as unknown as AsyncIterable<Uint8Array>) { if ((size += p.length) > MOST_BYTES) return null; parts.push(p) }
+      text = Buffer.concat(parts).toString('utf8')
+      if (text.includes('BEGIN:VCALENDAR')) cache = { src, at: now, text }
     } else {
-      if (!existsSync(src)) return null
+      if (!existsSync(src) || statSync(src).size > MOST_BYTES) return null
       text = readFileSync(src, 'utf8')
     }
-    return parseIcs(text)
+    const today = new Date(now); today.setHours(0, 0, 0, 0)
+    return parseIcs(text, today.getTime(), now + days * 86400_000)
   } catch {
     return null
   }
@@ -101,12 +87,11 @@ export function daysNamed(text: string, now: number): number[] {
 }
 
 // Free/busy for just these days (a group gets no more than the day it asked about).
-export function freeBusyForDays(busy: Busy[], days: number[], o: { now: number; workHours: { start: number; end: number }; recurring?: number }): string {
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone
+export function freeBusyForDays(busy: Busy[], days: number[], o: Shown): string {
   const lines = days.map((d) => {
-    const end = d + 86400_000
-    const b = busy.filter((x) => x.end > Math.max(d, o.now) && x.start < end).map((x) => `${fmtTime(Math.max(x.start, d))}–${fmtTime(Math.min(x.end, end))}`)
-    return `- ${fmtDay(d)}: ${b.length ? `busy ${b.join(', ')}; free otherwise in working hours` : 'free in working hours'}`
+    const taken = takenOn(busy, d, o.now)
+    const free = `${o.unsure ? 'looks ' : ''}free`
+    return `- ${fmtDay(d)}: ${taken[0] === 'all day' ? 'busy all day' : taken.length ? `busy ${taken.join(', ')}; ${free} otherwise in working hours` : `${free} in working hours`}`
   })
-  return [`Times are ${tz}. Working hours ${String(o.workHours.start).padStart(2, '0')}:00–${String(o.workHours.end).padStart(2, '0')}:00 on weekdays.`, ...lines, o.recurring ? '(Repeating events are not shown; say "probably".)' : ''].filter(Boolean).join('\n')
+  return [`${heading(o)}.`, ...lines, unsureNote(o.unsure)].filter(Boolean).join('\n')
 }

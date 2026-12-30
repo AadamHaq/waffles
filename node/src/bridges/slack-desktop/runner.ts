@@ -13,7 +13,7 @@ import type { BridgeBatch, BridgedChatState, BridgedMessage, BridgedPerson } fro
 import { blobFiles, readSlackDesktop, type DesktopChannel, type DesktopMessage, type DesktopState } from './reader'
 
 export type DesktopTeamState = { name: string; user: string; followed: string[]; firstDone: boolean; top?: string; sentUnread?: Record<string, number> }
-export type DesktopStateFile = { enabled: boolean; dir: string; linkedAt: number; teams: Record<string, DesktopTeamState>; ignored?: string[] }
+export type DesktopStateFile = { enabled: boolean; dir: string; linkedAt: number; teams: Record<string, DesktopTeamState>; ignored?: string[]; imported?: { at: number; messages: number; chats: number } }
 
 export interface DesktopHost {
   deliver(b: BridgeBatch): boolean
@@ -87,12 +87,15 @@ export class DesktopRunner {
       const r = readSlackDesktop(this.st.dir)
       for (const s of r.skipped) this.host.log(`slack: desktop cache: skipped a file it couldn't read (${s.why})`)
       let n = 0
+      let first = 0 // of those, from workspaces read for the first time
       let ok = true
       for (const s of r.states) {
         if (this.st.ignored?.includes(s.team)) continue
+        const before = this.st.teams[s.team]?.firstDone
         const got = this.take(s)
         if (got < 0) { ok = false; break }
         n += got
+        if (!before && this.st.teams[s.team].firstDone) this.st.imported = { at: Date.now(), messages: (first += got), chats: this.teams().reduce((all, t) => all + t.conversations, 0) }
       }
       if (ok) {
         this.lastSig = sig

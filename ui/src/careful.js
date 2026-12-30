@@ -3,7 +3,7 @@
 // half of a double-click would answer for the next person too; and it moves by itself when someone new asks, or when
 // a row goes, just as you press. So the second half of a double-click never presses one of these, and one that has
 // come to where it is by itself can't be pressed for a moment.
-const CAREFUL = '[data-ask], [data-inv-cancel], [data-acct]'
+const CAREFUL = '[data-ask], [data-inv-cancel], [data-acct], [data-cal="remove"]'
 
 export function careful(root, moment = 600) {
   let since = new Map() // this button, in this place → since when

@@ -11,9 +11,10 @@ import { MORE_SOURCES, sourceRow, machineWord, onLinux } from './sources.js'
 import { assistsUnder, loadChat, reduce } from './store.js'
 import { photoIn, photoLoader } from './photos.js'
 import { chatsPicker } from './chats-picker.js'
-import { connectDesktop, settingsHTML, updateBarHTML } from './desktop.js'
+import { connectDesktop, settingsHTML, updateBarHTML, usageNews } from './desktop.js'
 import { mountWrapped } from './wrapped.js'
 import { accountHTML } from './account.js'
+import { agentRow, calendarHTML, calendarLine, cantRun } from './calendar.js'
 import { askHTML, askLine, cardAsksHTML, goLabel, inviteHTML, requestsHTML, waitingCount } from './requests.js'
 import { careful } from './careful.js'
 
@@ -132,8 +133,8 @@ export function mount(root, conn) {
     return `${who} is handling this message. Tap to see what it’s doing`
   }
   const lineOf = (a) => (a.state === 'dismissed' ? 'You chose Not now' : a.state === 'reading' ? `${agentLabel(a.agents?.[0]?.harness)} is reading` : a.line || '')
-  const peerAgent = (a) => {
-    const p = a.agents?.[1]
+  const peerAgent = (a, step) => { // a step of the exchange says whose agent spoke: in a group there are several
+    const p = step?.by || a.agents?.[1]
     return p ? `${S.users[p.owner]?.name || 'Their'}’s ${NAMES[p.harness] || 'agent'}` : ''
   }
 
@@ -250,7 +251,7 @@ export function mount(root, conn) {
     const head = `<button class="dg-head" data-digest="1" aria-expanded="${ui.digest.open}">${mark(HOST(), { state: 'idle', size: 13 })}<span>Your agent picked up ${items.length === 1 ? 'one thing' : `${items.length} things`}</span>${I.chev}</button>`
     if (!ui.digest.open) return `<div class="digest">${head}</div>`
     const rows = items.map((d) => `<li><p>${esc(d.text)}</p>${d.why ? `<small>${esc(d.why)}</small>` : ''}<time>${helpers.ago ? esc(helpers.ago(d.at)) : ''}</time></li>`).join('')
-    return `<div class="digest open">${head}<ol class="dg-list">${rows}</ol><div class="dg-foot"><span>From other people's agents, within what you share with each. Only you see this.</span><button class="btn-text" data-digest-seen="1">Mark read</button></div></div>`
+    return `<div class="digest open">${head}<ol class="dg-list">${rows}</ol><div class="dg-foot"><span>${items.some((d) => d.from) ? "From other people's agents, within what you share with each. " : ''}Only you see this.</span><button class="btn-text" data-digest-seen="1">Mark read</button></div></div>`
   }
 
   function renderList() {
@@ -461,7 +462,7 @@ export function mount(root, conn) {
     const shown = quiet || ui.observe === a.id ? [] : cues === 'two' ? (a.log || []).slice(-2) : a.log || []
     const steps = shown.map(l => {
       const peer = l.who === 'them'
-      return `<span class="agent-step"><b>${peer ? '↙ ' + esc(peerAgent(a) || 'Their agent') : a.agents?.[1] ? '↗ ' + esc(who) : /^Found /.test(l.text) ? I.search : '•'}</b> ${stepText(l.text)}</span>`
+      return `<span class="agent-step"><b>${peer ? '↙ ' + esc(peerAgent(a, l) || 'Their agent') : a.agents?.[1] ? '↗ ' + esc(who) : /^Found /.test(l.text) ? I.search : '•'}</b> ${stepText(l.text)}</span>`
     }).join('')
     if (cues === 'quiet') {
       const theirsQ = a.agents?.[1] ? chibi(markOf(a.agents[1].harness), { state: st === 'talking' ? 'talking' : 'idle', size: 17, turn: 1 }) : ''
@@ -533,6 +534,8 @@ export function mount(root, conn) {
       html += `<div class="row them typing">${group ? `<span class="row-av">${av(S.users[id], 26)}</span>` : ''}<div class="bw"><div class="bubble dots"><i></i><i></i><i></i></div></div></div>`
     }
     if (!list.length) html += S.partial?.[c.id] ? `<p class="empty">Loading…</p>` : `<p class="empty">Say hello to ${esc(title(c))}${net(c) ? ` on ${esc(netName(net(c)))}` : ''}.</p>`
+    // One that waits for the person, and whose message isn't here (only the AIs have spoken, or it is further up), stands at the end.
+    if (canSee) for (const x of Object.values(S.assists)) if (x.chatId === c.id && x.state === 'ready' && x.proposal && !list.some((m) => m.id === x.msgId)) html += `<div class="under">${assistHTML(x)}</div>`
     // Earlier messages are a click away, not all loaded up front.
     const earlier = S.older?.[c.id] ? `<button class="cp-more older" data-older="1">Earlier messages</button>` : ''
     const before = box.scrollHeight - box.scrollTop
@@ -581,7 +584,7 @@ export function mount(root, conn) {
     const chibis = (a.agents?.length ? a.agents : [{ harness: h }]).map((g, i) => `<span class="sh-cb">${chibi(markOf(g.harness), { state: a.state === 'talking' ? 'talking' : i ? 'idle' : CHIBI_STATE[a.state], size: 26, turn: i })}<small>${i ? esc(peerAgent(a)) : esc(who)}</small></span>`).join('')
     const msg = (S.messages[a.chatId] || []).find((m) => m.id === a.msgId)
     const c = chat(a.chatId)
-    const rows = (a.log || []).map((l) => `<li class="${esc(l.who)}"><span class="step-mark">${mark(l.who === 'them' ? a.agents?.[1]?.harness : h, { state: 'idle', size: 15 })}</span><div><span class="tl-who">${l.who === 'them' ? esc(peerAgent(a) || 'Their agent') : esc(who)}</span><p>${stepText(l.text)}</p></div><time>${l.at ? helpers.time(l.at) : ''}</time></li>`).join('')
+    const rows = (a.log || []).map((l) => `<li class="${esc(l.who)}"><span class="step-mark">${mark(l.who === 'them' ? (l.by || a.agents?.[1])?.harness : h, { state: 'idle', size: 15 })}</span><div><span class="tl-who">${l.who === 'them' ? esc(peerAgent(a, l) || 'Their agent') : esc(who)}</span><p>${stepText(l.text)}</p></div><time>${l.at ? helpers.time(l.at) : ''}</time></li>`).join('')
     return `<div class="sh ${inline ? 'inline' : ''}" role="${inline ? 'region' : 'dialog'}" aria-label="What ${esc(who)} ${live ? 'is doing' : 'did'}">
       <div class="sh-head"><div><span class="sh-k">What ${esc(who)} ${live ? 'is doing' : 'did'}${c && layout() === 'compact' ? ` · ${esc(title(c))}` : ''}</span><b>${esc(a.state === 'reading' ? 'Reading' : lineOf(a))}</b></div><button class="ib sh-x" data-close-sheet="1" title="Close">${I.close}</button></div>
       ${rows ? '' : `<div class="sh-cbs">${chibis}</div>`}
@@ -639,7 +642,14 @@ export function mount(root, conn) {
     const bar = $('.upd'), html = updateBarHTML(st)
     bar.hidden = !html
     if (bar.innerHTML !== html) bar.innerHTML = html
+    news.state(st)
+    renderNews()
     if (ui.menu === 'settings') renderMenu()
+  }
+  function renderNews() {
+    const el = $('.unews'), html = news.html()
+    el.hidden = !html
+    if (el.innerHTML !== html) el.innerHTML = html
   }
   function renderBell() {
     const n = waitingCount(asks())
@@ -660,8 +670,8 @@ export function mount(root, conn) {
       // Drawn again on every change: keep the keyboard where it was.
       const f = el.contains(document.activeElement) ? document.activeElement.dataset : null
       const me = S.users[ME()] || {}
-      el.innerHTML = `<button class="mn-row" data-account="1">${av(me, 30)}<span class="mn-b"><b>${esc(me.name || 'Your account')}</b><small>Your account</small></span>${I.chev}</button>${desktop.state ? `<div class="mn-sep"></div>${settingsHTML(desktop.state)}` : ''}`
-      if (f) [...el.querySelectorAll('button')].find((b) => (f.desktopSet && b.dataset.desktopSet === f.desktopSet) || (f.desktop && b.dataset.desktop === f.desktop))?.focus()
+      el.innerHTML = `<button class="mn-row" data-account="1">${av(me, 30)}<span class="mn-b"><b>${esc(me.name || 'Your account')}</b><small>Your account</small></span>${I.chev}</button>${ui.agent ? `<button class="mn-row" data-cal="read"><span class="mn-ic mn-inv">${I.cal}</span><span class="mn-b"><b>Calendar</b><small>${esc(calendarLine(ui.agent))}</small></span>${I.chev}</button>${desktop.state?.switches?.some((s) => s.id === 'agent') ? '' : agentRow(ui.agent)}` : ''}${desktop.state ? `<div class="mn-sep"></div>${settingsHTML(desktop.state)}` : ''}`
+      if (f) [...el.querySelectorAll('button')].find((b) => (f.desktopSet && b.dataset.desktopSet === f.desktopSet) || (f.desktop && b.dataset.desktop === f.desktop) || (f.cal && b.dataset.cal === f.cal))?.focus()
       return
     }
     if (ui.menu === 'requests') { paint(el, requestsHTML(S.requests, askOpts())); return }
@@ -713,6 +723,7 @@ export function mount(root, conn) {
     if (!L) { el.innerHTML = ''; return }
     if (L.invite) return paint(el, card(L.invite.chat ? `Invite ${L.invite.chat.name}` : 'Invite someone', inviteHTML(L.invite, { tiers: TIER_COPY, sent: S.requests?.sent })))
     if (L.yours) return paint(el, card('Your account', accountHTML(L.yours))) // (`account` is which one a chat app has connected as)
+    if (L.cal) return paint(el, card('Your calendar', calendarHTML(L.cal)))
     if (L.person) { el.innerHTML = personHTML(L); return }
     const n = L.network
     const nm = netName(n)
@@ -1224,6 +1235,30 @@ export function mount(root, conn) {
       if (op === 'rename') flash('Saved. Your contacts see it now.')
     } catch (e) { setAccount({ busy: '', sure: '', error: e.message || 'That didn’t work. Try again.' }) }
   }
+  // ── Your calendar, and the always-on agent that uses it (calendar.js) ──
+  // Only in the window: the panel inside a chat app has no way to the settings.
+  async function loadAgent() {
+    if (conn.kind !== 'local') return
+    ui.agent = await conn.call('agent', { op: 'status' })
+    if (ui.menu === 'settings') renderMenu()
+  }
+  const setCal = (patch) => { if (ui.link?.cal) { ui.link = { cal: { ...ui.link.cal, ...patch } }; renderLink() } }
+  // The press is the person's yes: what it lets others hear is said beside the button.
+  async function calendar(op, changes) {
+    if (op === 'read') { ui.menu = false; ui.link = { cal: {} }; renderAll() }
+    if (ui.link?.cal?.busy) return
+    setCal({ busy: op, error: '', broken: false })
+    try {
+      if (changes) await conn.call('settings', { action: 'change', changes, confirm: true })
+      await loadAgent()
+      setCal({ data: ui.agent, busy: '', sure: false })
+      if (op === 'read' && ui.agent.calendar) conn.call('free_busy', { days: 1 }).catch((e) => { if (e.code === 'calendar_unreadable') setCal({ broken: true }) })
+    } catch (e) { setCal({ busy: '', sure: false, error: cantRun(e) || e.message || 'That didn’t work. Try again.' }) }
+  }
+  async function switchAgent(on) {
+    if (ui.link?.cal) return calendar('agent', { alwaysOnAgent: on })
+    try { await conn.call('settings', { action: 'change', changes: { alwaysOnAgent: on }, confirm: true }); await loadAgent() } catch (e) { flash(cantRun(e) || e.message) }
+  }
   async function doubt(chatId) {
     try { ui.doubt = (await conn.call('answer', { id: chatId })).request } catch (e) { flash(e.message) }
     renderFoot()
@@ -1258,6 +1293,7 @@ export function mount(root, conn) {
   ui.firstPaint = false
   if (!S.chats.length) refreshContacts()
   loadDigest(true)
+  loadAgent().catch(() => {}) // so the settings menu is whole when it opens
   if (params.get('person')) openPerson(params.get('person')) // debug: ?person=<user id> opens their card
   setInterval(() => loadDigest(), 60_000)
   // Show the connect buttons only where the host has the bridge tool.
@@ -1329,6 +1365,7 @@ export function mount(root, conn) {
   // The Connect Slack card: tokens from the form to the node, nowhere else.
   root.addEventListener('submit', (e) => {
     if (e.target.closest?.('.inv-f')) { e.preventDefault(); return makeInvite() }
+    if (e.target.closest?.('.cal-f')) { e.preventDefault(); const link = $('.cal-f input').value.trim(); return link ? calendar('add', { calendar: link }) : $('.cal-f input').focus() }
     if (e.target.closest?.('.ac-name')) { e.preventDefault(); return account('rename', { name: $('.ac-name input').value }) }
     if (e.target.closest?.('.ac-group')) { e.preventDefault(); const name = $('.ac-group input').value.trim(); return name ? account('new_group', { name }) : $('.ac-group input').focus() }
     // Telegram's two-step password: to the node, which hands it to Telegram; nowhere else.
@@ -1374,6 +1411,10 @@ export function mount(root, conn) {
     if (d.invTier) return setInvite({ tier: d.invTier, email: $('.inv-mail')?.value || '', error: '' })
     if (d.invGroup) return makeInvite('group')
     if (d.account) return account('read')
+    if (d.cal === 'read') return calendar('read')
+    if (d.cal === 'remove') return calendar('remove', { calendar: 'none' })
+    if (d.cal) return setCal({ sure: d.cal === 'sure' })
+    if ('agentOn' in d) return switchAgent(d.agentOn === '1')
     if ('acctSure' in d) return setAccount({ sure: d.acctSure })
     if (d.acct) { const [op, id] = d.acct.split(/:(.*)/s); return account(op, { id }) }
     if (d.invCancel) return act(conn.call('cancel_invite', { code: d.invCancel }))
@@ -1418,12 +1459,14 @@ export function mount(root, conn) {
       renderMenu()
       if (ui.menu) {
         $('.menu').scrollTop = 0
+        if (ui.menu === 'settings') loadAgent().catch(() => {})
         if (ui.menu === 'settings' || ui.menu === 'requests') return
         if (ui.menu !== 'providers') refreshContacts()
         refreshBridges()
       }
       return
     }
+    if (d.usageNews) return news.press(d.usageNews)
     if (d.desktopSet) return desktop.set(d.desktopSet, d.on === '1')
     if (d.year) return d.year === 'hide' ? wrapped?.hide() : wrapped?.open()
     if (d.desktop) {
@@ -1463,6 +1506,16 @@ export function mount(root, conn) {
   window.wafflesRequests = () => { ui.menu = 'requests'; ui.view = 'list'; renderAll(); return true }
   const wrapped = mountWrapped(root, conn)
   const desktop = connectDesktop(window, renderDesktop)
+  const news = usageNews(desktop, renderNews)
+  // Read is: nothing over it, and somebody at this window, who typed here or moved the pointer a moment ago.
+  if (window.wafflesDesktop) { // only the app's own window has the line
+    let here = 0
+    for (const e of ['pointermove', 'pointerdown', 'keydown', 'wheel']) window.addEventListener(e, () => { here = Date.now() }, { capture: true, passive: true })
+    setInterval(() => {
+      const el = $('.unews'), r = !el.hidden && el.getBoundingClientRect()
+      news.tick(!!r && r.width > 0 && document.visibilityState === 'visible' && (document.hasFocus() || Date.now() - here < 10_000) && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)))
+    }, 1000)
+  }
 
   return { ui, renderAll, open, setVariant }
 }
@@ -1524,6 +1577,7 @@ export const SKELETON = `
     <button class="ib" data-menu="settings" title="Settings and your account" aria-label="Settings and your account">${I.gear}</button>
   </header>
   <div class="upd" role="status" hidden></div>
+  <div class="unews" role="status" hidden></div>
   <div class="year" hidden></div>
   <input class="l-search" placeholder="Search chats and people" autocomplete="off" aria-label="Search chats and people">
   <div class="prov-chips" role="toolbar" aria-label="Provider" hidden></div>

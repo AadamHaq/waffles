@@ -66,6 +66,7 @@ enum UpdateNote {
       "lines": Array(notes.prefix(3)), "at": at.timeIntervalSince1970, "seen": false,
     ] as [String: Any], forKey: "updateNote")
     AppConfig.log("updated to \(AppConfig.version) (\(now)) from \(fromVersion.map { "\($0) " } ?? "")\(fromBuild.map { "(\($0))" } ?? "an older build"); the note will show once")
+    Reports.send("update_installed")
   }
 
   // The note not yet shown, if any.

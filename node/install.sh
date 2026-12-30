@@ -143,6 +143,8 @@ if [ -n "$UNINSTALL" ]; then
       fi
     fi
   else
+    # Told only while "Share usage data" is on. A version from before this doesn't know the word, and would open.
+    if [ -x "$BIN/waffles-app" ] && grep -q -e --uninstalled "$BIN/waffles-app"; then run "$BIN/waffles-app" --uninstalled >/dev/null 2>&1 || true; fi
     [ -x "$BIN/waffles" ] && { run "$BIN/waffles" service uninstall || true; }
     # The window and tray app, its launcher and its login item.
     if [ -z "$DRY" ]; then pkill -f "$BIN/waffles-app" 2>/dev/null || true; fi

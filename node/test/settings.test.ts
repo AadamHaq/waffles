@@ -19,6 +19,7 @@ import { startNode, type WafflesNode } from '../src/node'
 import { localToken, saveConfig } from '../src/paths'
 import { chooseHarness, detectHarnesses, type Detection } from '../src/agent/detect'
 import { CODEX_DISABLE, claudeArgs, codexArgs, parseCodexEvents, scriptedHarness, type TurnRun } from '../src/agent/harness'
+import { calendarName, calendarProblem } from '../src/agent/calendar-link'
 import { DEFAULT_SETTINGS } from '../src/agent/rules'
 import { migrateSettings } from '../src/agent/state'
 import { fakeServer, type FakeServer } from './fake-server'
@@ -307,12 +308,77 @@ describe('waffles_settings on a node', () => {
     await change({ shareWhatItWorksOut: 'close' }, true)
   })
 
-  test('a calendar needs confirm; removing it doesn\'t', async () => {
-    expect((await change({ calendar: 'https://example.com/pat.ics' })).needsConfirm[0].key).toBe('calendar')
-    expect((await change({ calendar: 'https://example.com/pat.ics' }, true)).changed).toBe(true)
-    expect(await value('calendar')).toBe('a calendar link')
-    expect((await change({ calendar: 'none' })).changed).toBe(true)
-    expect(await value('calendar')).toBeNull()
+  describe('a calendar', () => {
+    const ICS = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nDTSTART:20300101T100000Z\r\nDTEND:20300101T110000Z\r\nSUMMARY:Dentist\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n'
+    let site: ReturnType<typeof Bun.serve>, asked = 0
+    const link = (path: string) => `http://127.0.0.1:${site.port}/${path}`
+    beforeAll(() => {
+      site = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+        asked++
+        const p = new URL(req.url).pathname
+        return p === '/private-s3cr3t/basic.ics' ? new Response(ICS) : p === '/page-s3cr3t' ? new Response('<!doctype html><title>Sign in</title>') : new Response('no', { status: p === '/busy-s3cr3t' ? 503 : 404 })
+      } })
+    })
+    afterAll(() => site.stop(true))
+
+    test('needs confirm, and isn\'t even fetched before; removing it doesn\'t', async () => {
+      const r = await change({ calendar: link('private-s3cr3t/basic.ics') })
+      expect(r.needsConfirm[0].key).toBe('calendar')
+      expect(r.needsConfirm[0].why).toContain('a group')
+      expect(asked).toBe(0)
+      expect(await value('calendar')).toBeNull()
+      expect((await change({ calendar: link('private-s3cr3t/basic.ics') }, true)).changed).toBe(true)
+      expect(await value('calendar')).toBe('a calendar link')
+      expect((await change({ calendar: 'none' })).changed).toBe(true)
+      expect(await value('calendar')).toBeNull()
+    })
+
+    test('its link is in nothing that comes back, or is written down, whatever way it was spelled', async () => {
+      const r = await change({ calendar: link('private-s3cr3t/basic.ics').replace('http://', 'HTTP://') }, true)
+      const seen = JSON.stringify([r, await rpc('settings', { action: 'read' }), await rpc('settings', { action: 'guide' }), await rpc('agent'), await rpc('agent', { op: 'log' }), await rpc('free_busy', { days: 2 }), await rpc('state')])
+      expect(seen).toContain('a calendar link')
+      expect(seen).not.toContain('s3cr3t')
+      expect(seen).not.toContain('Dentist')
+      expect(node.store.get('agent:settings')).toContain('http://127.0.0.1') // kept as a link, so it is read as one
+      await change({ calendar: 'none' })
+    })
+
+    test('one that can\'t be read is refused, says why without the link, and what was there stays', async () => {
+      await change({ calendar: link('private-s3cr3t/basic.ics') }, true)
+      for (const [bad, why] of [['page-s3cr3t', /opens a web page, not a calendar/], ['gone-s3cr3t', /doesn’t open a calendar/], ['busy-s3cr3t', /isn’t answering properly/]] as const) {
+        const e: any = await change({ calendar: link(bad), quietHours: '1-2' }, true).then(() => null, (x) => x)
+        expect(e.message).toMatch(why)
+        expect(e.message).not.toContain('s3cr3t')
+      }
+      await expect(change({ calendar: 'http://127.0.0.1:1/s3cr3t.ics' }, true)).rejects.toThrow(/couldn’t be reached/)
+      await expect(change({ calendar: 'my calendar' }, true)).rejects.toThrow(/an .ics link/)
+      expect(await value('calendar')).toBe('a calendar link')
+      expect(await value('quietHours')).toBe('off')
+      await change({ calendar: 'none' })
+    })
+
+    test('a file works too, if it is a calendar', async () => {
+      const dir = tmp('cal'), good = join(dir, 'me.ics'), bad = join(dir, 'notes.txt')
+      writeFileSync(good, ICS); writeFileSync(bad, 'buy milk')
+      await expect(change({ calendar: bad }, true)).rejects.toThrow(/isn’t a calendar/)
+      expect((await change({ calendar: good }, true)).changed).toBe(true)
+      expect(await value('calendar')).toBe(good)
+      await change({ calendar: 'none' })
+    })
+
+    test('what a link is called, and which one to copy instead', async () => {
+      expect(calendarName('https://calendar.google.com/calendar/ical/x/private-1/basic.ics')).toBe('a Google Calendar link')
+      expect(calendarName('https://outlook.live.com/owa/calendar/1/calendar.ics')).toBe('an Outlook link')
+      expect(calendarName('https://p12-caldav.icloud.com/published/2/x')).toBe('an Apple Calendar link')
+      expect(calendarName('https://calendar.google.com.evil.example/x')).toBe('a calendar link')
+      expect(calendarName('webcal://x.example/secret')).toBe('a calendar link') // saved by the command line as typed
+      const real = globalThis.fetch
+      globalThis.fetch = (async () => new Response('<html>')) as any
+      try {
+        expect(await calendarProblem('https://calendar.google.com/calendar/embed?src=x')).toContain('Secret address in iCal format')
+        expect(await calendarProblem('https://outlook.office365.com/owa/calendar/1/calendar.html')).toContain('ICS link, not the HTML')
+      } finally { globalThis.fetch = real }
+    })
   })
 
   test('a documents folder needs confirm and must be a real folder; removing it doesn\'t', async () => {

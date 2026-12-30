@@ -25,6 +25,8 @@
     <EmbeddedResource Include="Waffles.ico" LogicalName="Waffles.ico" />
     <!-- The first-run screens, built from ../../ui by ../build.sh. -->
     <EmbeddedResource Include="setup.html" LogicalName="setup.html" />
+    <!-- All that the app can report, from ../../shared by ../build.sh. -->
+    <EmbeddedResource Include="reports.json" LogicalName="reports.json" />
     <Compile Remove="setup/**" />
     <EmbeddedResource Remove="setup/**" />
   </ItemGroup>

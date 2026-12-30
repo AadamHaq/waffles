@@ -126,13 +126,15 @@ namespace Waffles {
   sealed class Node {
     Process proc;
     int backoff = 2000;
+    int ended; // how often it did by itself, since the app started
     bool stopping;
+    void Ended(string code, double seconds) => Reports.Send("engine_ended", ("code", code), ("at_least_seconds", seconds), ("times", ++ended));
     public bool Ours => proc != null && !proc.HasExited;
     public string Note = "";
     public void Start(Func<bool> someoneElse) {
       if (stopping || Ours) return;
       if (someoneElse()) { Note = "A Waffles node this app didn't start is running for this folder."; return; }
-      if (!File.Exists(Config.Exe)) { Note = $"waffles.exe is missing from {Config.Dir}. Run the installer again."; return; }
+      if (!File.Exists(Config.Exe)) { Note = $"waffles.exe is missing from {Config.Dir}. Run the installer again."; Ended("missing", 0); return; }
       Directory.CreateDirectory(Config.Home);
       var log = Path.Combine(Config.Home, "daemon.log");
       var psi = new ProcessStartInfo(Config.Exe, "daemon") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Config.Home };
@@ -157,13 +159,20 @@ namespace Waffles {
         p.Exited += (s, e) => {
           try { w.Dispose(); } catch { }
           if (stopping) return;
+          int code = 0; try { code = p.ExitCode; } catch { }
+          var ran = (DateTime.UtcNow - started).TotalSeconds;
           // A long run resets the wait; one that stops at once waits longer each time.
-          backoff = (DateTime.UtcNow - started).TotalSeconds > 60 ? 2000 : Math.Min(backoff * 2, 30000);
-          new Thread(() => { Thread.Sleep(backoff); Start(someoneElse); }) { IsBackground = true }.Start();
+          backoff = ran > 60 ? 2000 : Math.Min(backoff * 2, 30000);
+          new Thread(() => {
+            Thread.Sleep(backoff);
+            // Told only now: when Windows shuts down, both of us end, and that is nothing to tell.
+            if (!stopping) Ended(code >= 0 && code < 256 ? code.ToString() : code.ToString("x8"), ran);
+            Start(someoneElse);
+          }) { IsBackground = true }.Start();
         };
         proc = p;
         Note = "";
-      } catch (Exception ex) { Note = "Couldn't start the node: " + ex.Message; }
+      } catch (Exception ex) { Note = "Couldn't start the node: " + ex.Message; Ended("blocked", 0); }
     }
     // After Pause: run the node again.
     public void Resume(Func<bool> someoneElse) { stopping = false; backoff = 2000; Start(someoneElse); }
@@ -195,7 +204,7 @@ namespace Waffles {
       Size = new Size(Math.Min(Width, room.Width), Math.Min(Height, room.Height));
       StartPosition = FormStartPosition.CenterScreen;
       Controls.Add(web);
-      FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
+      FormClosing += (s, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; setup?.Closed(); Hide(); } };
     }
     Task starting;
     Setup setup; // while its pages are shown; null for the node's page
@@ -225,7 +234,9 @@ namespace Waffles {
       // The page's own process ended (out of memory, a crash): it is white from then on, so ask again.
       web.CoreWebView2.ProcessFailed += (s, e) => {
         AppLog.Write($"window: WebView2 {e.ProcessFailedKind}");
-        if (e.ProcessFailedKind == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedKind.RenderProcessExited && !InSetup) BeginInvoke((Action)ShowWaiting);
+        bool page = e.ProcessFailedKind == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedKind.RenderProcessExited;
+        if (page || e.ProcessFailedKind == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedKind.BrowserProcessExited) Reports.Send("page_ended", ("why", Why(e.Reason)));
+        if (page && !InSetup) BeginInvoke((Action)ShowWaiting);
       };
       // Each page is heard only while it is the one shown.
       web.CoreWebView2.WebMessageReceived += async (s, e) => {
@@ -262,7 +273,22 @@ namespace Waffles {
       web.CoreWebView2.NavigateToString(Setup.Html);
     }
     public void EndSetup() { setup = null; Forget(); }
-    void Forget() { loaded = ""; arrived = waiting = pending = false; going = 0; }
+    void Forget() { loaded = ""; arrived = waiting = pending = false; going = 0; ping = null; }
+    static string Why(Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedReason r) =>
+      r == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedReason.OutOfMemory ? "out_of_memory" : r == Microsoft.Web.WebView2.Core.CoreWebView2ProcessFailedReason.Terminated ? "ended" : r.ToString().ToLowerInvariant();
+    // For Watch (Reports.cs): what is wrong with what the window shows now. The page is asked whether it has more than its
+    // empty frame (ui/src/ui.js), and whether Windows ever painted it: with its graphics stuck, the window stays white. What
+    // it answers is seen the next time.
+    Task<string> ping;
+    public string Trouble() {
+      if (!Visible || WindowState == FormWindowState.Minimized) { ping = null; return null; }
+      if (web.CoreWebView2 == null) return "blank"; // white until its browser is there
+      if (!InSetup && !arrived) return "starting";
+      if (ping != null && !ping.IsCompleted) return "page";
+      bool empty = ping != null && (ping.IsFaulted || ping.Result == "false");
+      ping = web.CoreWebView2.ExecuteScriptAsync("!!document.querySelector('.rows > *, .compact > *, .gate, #setup > *') && (document.hidden || performance.getEntriesByName('first-contentful-paint').length > 0)");
+      return empty ? "blank" : "";
+    }
     // Instead of a white window, until the node's page is there (KeepPage keeps asking).
     void ShowWaiting() {
       if (InSetup || waiting || web.CoreWebView2 == null) return;
@@ -363,6 +389,7 @@ namespace Waffles {
       if (inst == null && !byHand) return;
       if (!byHand && UpdatedToday(inst)) return;
       State = Phase.Checking; Changed();
+      var step = "list"; // where it stops, if it does
       try {
         var server = Server();
         var m = json.DeserializeObject(await http.GetStringAsync(server + "/dl/waffles-windows.json").ConfigureAwait(false)) as Dictionary<string, object>;
@@ -380,14 +407,19 @@ namespace Waffles {
         Build = theirs;
         if (same || theirs == 0 || theirs <= ours) { State = Phase.UpToDate; Changed(); return; }
         State = Phase.Downloading; Changed();
+        Reports.Found(theirs);
+        step = "disk";
         var dir = Path.Combine(Path.GetTempPath(), "Waffles-update"); Directory.CreateDirectory(dir);
         var dst = Path.Combine(dir, "Waffles-setup-" + sha.Substring(0, 8) + ".exe");
+        step = "download";
         var bytes = await http.GetByteArrayAsync(server + "/dl/" + Uri.EscapeDataString(file)).ConfigureAwait(false);
         string got; using (var h = SHA256.Create()) got = string.Concat(Array.ConvertAll(h.ComputeHash(bytes), b => b.ToString("x2")));
+        step = "checksum";
         if (got != sha) throw new Exception("the download didn't match its checksum");
+        step = "disk";
         File.WriteAllBytes(dst, bytes);
         staged = dst; tried = false; State = Phase.Ready; AppLog.Write($"update: {Version} ({theirs}) is ready"); Changed();
-      } catch (Exception x) { Error = x.Message; State = Phase.Failed; Changed(); }
+      } catch (Exception x) { Error = x.Message; State = Phase.Failed; Changed(); Reports.Send("update_failed", ("why", step)); }
     }
     public void Apply() {
       if (staged == null || !File.Exists(staged)) return;
@@ -395,7 +427,7 @@ namespace Waffles {
       try { File.WriteAllText(Path.Combine(Config.Home, "update-note.json"), json.Serialize(new { version = Version, build = Build, notes = Notes, pending = true, at = DateTime.UtcNow.ToString("o") })); } catch { }
       var psi = new ProcessStartInfo(staged, "/quiet") { UseShellExecute = false, CreateNoWindow = true };
       psi.EnvironmentVariables["WAFFLES_HOME"] = Config.Home;
-      try { Process.Start(psi); } catch (Exception x) { Error = x.Message; State = Phase.Failed; Changed(); }
+      try { Process.Start(psi); } catch (Exception x) { Error = x.Message; State = Phase.Failed; Changed(); Reports.Send("update_failed", ("why", "start")); }
     }
   }
 
@@ -410,9 +442,14 @@ namespace Waffles {
     MainWindow window;
     bool first = SetupState.First;
     bool noWebView; // told once per run
+    readonly Watch watch;
 
     MainWindow Window() {
-      if (window == null || window.IsDisposed) window = new MainWindow { FromPage = FromPage };
+      if (window == null || window.IsDisposed) {
+        window = new MainWindow { FromPage = FromPage };
+        window.VisibleChanged += (s, e) => watch.Opened();
+        window.Activated += (s, e) => watch.Opened();
+      }
       return window;
     }
     // Setup's pages: Welcome on the first run, or Connect your apps and your AI once signed in.
@@ -423,10 +460,11 @@ namespace Waffles {
       try {
         if (w.InSetup) { await w.Present(); return; }
         await w.ShowSetup(new Setup(api, async () => last ?? await api.HealthAsync(), welcome, m => w.Tell("wafflesSetup", m), () => {
-          if (welcome) first = false; else SetupState.Dismiss();
+          if (welcome) first = false; else { SetupState.Reached("done"); SetupState.Dismiss(); }
           w.EndSetup();
           OpenWindow();
         }));
+        if (!welcome) SetupState.Reached("apps");
       } catch (Exception) { WithoutWebView(); }
     }
     // No WebView2 runtime (it comes with Windows 11, not with every Windows 10): Waffles' page opens
@@ -469,11 +507,11 @@ namespace Waffles {
       }
       switches.Add(new { id = "autoUpdate", label = "Update automatically", on = Updater.Automatic });
       switches.Add(new { id = "login", label = "Start at login", on = StartsAtLogin() });
-      if (Config.IsDefaultHome) switches.Add(new { id = "usage", label = "Share usage data", note = "Never your messages", on = SetupState.Sharing });
+      if (Config.IsDefaultHome) switches.Add(new { id = "usage", label = "Share usage data", note = "What you use and what goes wrong. Never your messages", on = SetupState.Sharing });
       var buttons = new List<object>();
       if (Config.IsDefaultHome && last?.SignedIn == true) buttons.Add(new { id = "connect", label = "Connect apps and AI…" });
       // No Pause here: it stops the page too, and only the tray could bring it back.
-      return new { version = AppVersion, build = Updater.Installed() is Dictionary<string, object> i && i.TryGetValue("build", out var b) ? Convert.ToString(b) : "unknown", update, switches, buttons };
+      return new { version = AppVersion, build = Updater.Installed() is Dictionary<string, object> i && i.TryGetValue("build", out var b) ? Convert.ToString(b) : "unknown", update, switches, buttons, usageNew = Config.IsDefaultHome && SetupState.Sharing && !SetupState.Told };
     }
     bool AgentOn => Agent != null && Agent.TryGetValue("on", out var on) && Equals(on, true);
     static bool OverlayOnWhatsApp => !(SetupState.OverlayApps().TryGetValue("whatsapp", out var on) && Equals(on, false));
@@ -497,6 +535,7 @@ namespace Waffles {
             case "install": updater.Apply(); break;
             case "check": _ = updater.Check(true); break;
             case "connect": ShowSetup(); return;
+            case "usageSeen": try { SetupState.Tell(); } catch { } break;
           }
           break;
       }
@@ -509,6 +548,7 @@ namespace Waffles {
     DateTime? held; // since when something has kept an update waiting
     Dictionary<string, object> status, whatsapp;
     bool paused;
+    bool? signedIn; // the last the node said of it
 
     public App(bool background, EventWaitHandle show) {
       AppLog.Write($"app: started, build {(Updater.Installed() is Dictionary<string, object> b0 && b0.TryGetValue("build", out var bn0) ? bn0 : "unknown")}{(background ? ", in the tray" : "")}");
@@ -522,11 +562,12 @@ namespace Waffles {
       try { WinOverlay.Start(api); } catch { }
       tray.BalloonTipClicked += (s, e) => { if (askedFor) ShowRequests(); else if (NotePending()) ShowNote(); else OpenWindow(); };
       tray.Visible = true;
-      if (!first) SetupState.Capture("windows_app_started");
+      if (!first) Reports.Send("windows_app_started");
       node.Start(SomeoneElsesNode);
       timer.Tick += async (s, e) => await Refresh();
       timer.Start();
       var ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+      watch = new Watch(ui, () => paused || window == null || window.IsDisposed ? null : window.Trouble());
       updater.Changed = () => ui.Post(_ => TellPage(), null);
       updates.Tick += async (s, e) => { updates.Interval = 6 * 3600 * 1000; await updater.Check(false); };
       updates.Start();
@@ -534,7 +575,8 @@ namespace Waffles {
       var ctx = SynchronizationContext.Current;
       new Thread(() => { while (show.WaitOne()) ctx.Post(_ => OpenWindow(), null); }) { IsBackground = true }.Start();
       if (!background) OpenWindow();
-      if (NotePending() && FirstTelling()) tray.ShowBalloonTip(10000, "Waffles is updated", "Click to see what changed.", ToolTipIcon.Info);
+      if (NotePending() && FirstTelling()) { tray.ShowBalloonTip(10000, "Waffles is updated", "Click to see what changed.", ToolTipIcon.Info); Reports.Send("update_installed"); }
+      else if (NotePending(false) && FirstTelling("missed")) Reports.Send("update_failed", ("why", "not_installed"));
       _ = Refresh();
     }
 
@@ -547,6 +589,7 @@ namespace Waffles {
     async Task Refresh() {
       var h = paused ? null : await api.HealthAsync();
       last = h;
+      if (h != null) { if (signedIn == false && h.SignedIn) SetupState.Reached("signed_in"); signedIn = h.SignedIn; }
       AppLog.Change(h == null ? paused ? "node: paused" : "node: no answer" : $"node: {h.Version} answers, {(h.Connected ? "connected" : "not connected")}, {(h.SignedIn ? "signed in" : "signed out")}");
       if (window != null && !window.IsDisposed && window.Visible) try { await window.KeepPage(h?.Base); } catch (Exception x) { AppLog.Write("window: " + x.GetType().Name + ": " + x.Message); }
       // An update that is ready goes in once the window is closed, whenever that is.
@@ -560,6 +603,7 @@ namespace Waffles {
       if (free && (window == null || window.IsDisposed || !window.Visible)) updater.ApplyByItself();
       if (h == null) { status = null; whatsapp = null; tray.Text = paused ? "Waffles: paused" : "Waffles"; return; }
       try { status = await api.RpcAsync(h.Base, "status") as Dictionary<string, object>; } catch { status = null; }
+      Reports.FromEngine(status);
       try { whatsapp = await api.RpcAsync(h.Base, "bridge", new { op = "status", network = "whatsapp" }) as Dictionary<string, object>; } catch { whatsapp = null; }
       tray.Text = h.Connected ? "Waffles: connected" : "Waffles";
       TellRequest();
@@ -705,21 +749,23 @@ namespace Waffles {
 
     static string NoteFile => Path.Combine(Config.Home, "update-note.json");
     // The notification comes once per update, clicked or not; the menu's "Updated: see what changed" stays until it is read.
-    static bool FirstTelling() {
+    // That an update never got in is told apart from it (`missed`): it may still get in, and then the notification comes.
+    static bool FirstTelling(string mark = "told") {
       try {
         var t = File.ReadAllText(NoteFile);
-        if (t.Contains("\"told\":true")) return false;
-        File.WriteAllText(NoteFile, t.Replace("\"pending\":true", "\"pending\":true,\"told\":true"));
+        if (t.Contains($"\"{mark}\":true")) return false;
+        File.WriteAllText(NoteFile, t.Replace("\"pending\":true", $"\"pending\":true,\"{mark}\":true"));
       } catch { }
       return true;
     }
-    // Shown once, and only if the build the note was for is the one installed now.
-    static bool NotePending() {
+    // Shown once, and only if the build the note was for is the one installed now. `installed` false: an older one still
+    // is, so the update we started never got in.
+    static bool NotePending(bool installed = true) {
       try {
         var t = File.ReadAllText(NoteFile);
-        var b = System.Text.RegularExpressions.Regex.Match(t, "\"build\":(\\d+)").Groups[1].Value;
+        var b = long.Parse(System.Text.RegularExpressions.Regex.Match(t, "\"build\":(\\d+)").Groups[1].Value);
         var inst = Updater.Installed();
-        return t.Contains("\"pending\":true") && inst != null && inst.TryGetValue("build", out var ib) && Convert.ToString(ib) == b;
+        return t.Contains("\"pending\":true") && inst != null && inst.TryGetValue("build", out var ib) && (installed ? Convert.ToInt64(ib) == b : Convert.ToInt64(ib) < b);
       } catch { return false; }
     }
     static string[] LastNote() {
@@ -785,7 +831,7 @@ namespace Waffles {
     // Waffles' own sign-in page, opened from the window: the node waits for it to be finished there.
     static DateTime signInOpened = DateTime.MinValue;
     public static void OpenInBrowser(string url) {
-      if (url.Contains("/link?code=")) signInOpened = DateTime.UtcNow;
+      if (url.Contains("/link?code=")) { signInOpened = DateTime.UtcNow; SetupState.Reached("browser"); }
       try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
     }
 
@@ -826,6 +872,7 @@ namespace Waffles {
         File.WriteAllText(args[2], new JavaScriptSerializer().Serialize(g.ToJson(Array.IndexOf(args, "--names") >= 0)));
         return;
       }
+      if (args.Length >= 1 && args[0] == "--uninstalling") { Leaving.Ask(Array.IndexOf(args, "--quiet") >= 0); return; }
       if (args.Length >= 3 && args[0] == "--overlay-render") { WinOverlay.RenderMock(args[1], args[2]); return; }
       bool background = Array.IndexOf(args, "--background") >= 0;
       using (var mutex = new Mutex(true, "Local\\waffles-" + Config.HomeId, out bool first))

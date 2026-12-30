@@ -23,6 +23,8 @@ import { redactBatch } from './redact'
 import { nodeChats, ChoiceError } from './chat-choice'
 import { createBridges, NETWORKS, notSetUp, SENDER_IDS, type BridgeBatch, type BridgedMessage, type BridgedPerson, type BridgeOptions, type BridgeStatus } from './bridges'
 import { createConnection, type Frame } from './conn'
+import { endings } from './ended'
+import { FROM_OUTSIDE, found, foundNothing, sourceState, toolPart, troubles, usage } from './used'
 import { loadKeys, open as openEnv, openFile, publicKeys, seal, sealFile, signEvent, verifyEvent, type Envelope } from './crypto'
 import { basename, dirname, join as joinPath, resolve, sep } from 'node:path'
 import { createHash } from 'node:crypto'
@@ -47,7 +49,7 @@ import { detectHarnesses, type Detection } from './agent/detect'
 import { SettingsError, changeSettings, readSettings, settingsGuide, type SettingsCtx } from './agent/settings'
 import { isIntent, isItemShare, NETWORK_SOURCES, type Intent } from './agent/rules'
 import { isItemKind } from './agent/state'
-import { daysNamed, freeBusyForDays, freeBusyText, loadCalendar } from './agent/calendar'
+import { daysNamed, freeBusyForDays, freeBusyText } from './agent/calendar'
 import { TIERS, TIER_PEOPLE, isTier, tierRules, type Tier } from './policy'
 // The rules for the tiers in an answer, beside each `tier` (instead of a preamble in the MCP instructions).
 const withTierRules = (tiers: unknown[]) => { const r = tierRules(tiers); return r ? { tierRules: r } : {} }
@@ -62,7 +64,7 @@ import { applyChatState, clearsHere, unreadTotals } from './unread'
 export type CallFrom = { person: boolean; panel?: boolean }
 
 // The one version number: every build reads it from here. Raise it in each release of the desktop apps.
-export const VERSION = '0.3.0'
+export const VERSION = '0.4.0'
 
 // An RPC failure with a code the UI and MCP can show as-is.
 export class RpcError extends Error {
@@ -106,6 +108,8 @@ export type NodeOpts = {
   bridges?: Omit<BridgeOptions, 'home' | 'log'>
   openUrl?: (url: string) => void // how sign-in links get opened (default: the browser)
   loginPollMs?: number // tests poll faster
+  usageMs?: number // for how long what is used is counted before the app hears of it (default a minute)
+  usageDayMs?: number // how long after the start the day's report is made (default 3 min)
   // May `send_file` read a path on this machine? A Mac's node: yes. A node
   // the server hosts for someone: no, data only.
   localFiles?: boolean
@@ -130,7 +134,7 @@ const PALETTE = ['#E8590C', '#1C7ED6', '#2F9E44', '#AE3EC9', '#0B7285', '#C2255C
 const colorFor = (id: string) => PALETTE[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % PALETTE.length]
 
 // What works before this Mac is linked to an account.
-const SIGNED_OUT_OK = new Set(['sign_in', 'status'])
+const SIGNED_OUT_OK = new Set(['sign_in', 'status', 'used'])
 
 const ACTIVE = ['reading', 'waiting', 'talking', 'working', 'ready']
 const PAYLOAD_KINDS = ['text', 'link', 'file', 'event']
@@ -204,6 +208,10 @@ export async function startNode(opts: NodeOpts) {
   const keys = loadKeys(home)
   const store = openStore(home)
   const bridges = createBridges({ home, log, ...(opts.bridges || {}), ...(opts.bridges?.telegram === false ? {} : { telegram: { version: VERSION, ...(opts.bridges?.telegram || {}) } }) })
+  const ended = endings() // for the desktop app's reports
+  const use = usage(ended.tell, opts.usageMs)
+  const today = () => new Date().toISOString().slice(0, 10)
+  const trouble = troubles(use.count, today)
   const listeners = new Set<(ev: Json) => void>()
   const timers = new Set<ReturnType<typeof setTimeout>>()
   let cfg: Config = loadConfig(home)
@@ -1042,7 +1050,10 @@ export async function startNode(opts: NodeOpts) {
         }, 20)
       })
     }
+    if (b.current) ended.status(b.current(), true, b.chatsOptIn)
     b.onStatus?.((s) => {
+      ended.status(s, false, b.chatsOptIn)
+      trouble(s)
       emit({ type: 'bridge', network, ...publicStatus(s) })
       if (network === 'whatsapp' && s.status === 'linked') ownNumber(s.account)
       if (s.status === 'linked') void choice.refresh(network).catch(() => {})
@@ -1064,6 +1075,9 @@ export async function startNode(opts: NodeOpts) {
     }
     bridgesStarted = true
     for (const b of bridges.values()) b.start?.()
+    // On a Mac, WhatsApp switches itself on as it starts. When that fails, it is known now. (Kept from Waffles, it didn't try.)
+    const wa = (opts.bridges?.platform ?? process.platform) === 'darwin' ? bridges.get('whatsapp')?.current?.() : undefined
+    if (wa?.available && wa.status === 'unlinked' && wa.error) { ended.connect.start('whatsapp'); ended.connect.end('whatsapp', wa.error.code) }
     for (const n of choice.choices.keys()) later(() => void choice.refresh(n, true).catch(() => {}), 50)
   }
 
@@ -1071,6 +1085,19 @@ export async function startNode(opts: NodeOpts) {
   // With nobody at a terminal, the node signs itself in: it asks the server
   // for a link, the person opens it, signs in and clicks "Link this Mac",
   // and the node notices and connects. One link at a time.
+  // Somebody pressed to sign in, and when; for the reports (`stuck`).
+  let signing: { since: number; presses: number } | null = null
+  function signingIn() {
+    if (me()) return
+    if (signing) { signing.presses++; return }
+    signing = { since: Date.now(), presses: 1 }
+    later(() => signInEnded('still'), 3 * 60_000)
+  }
+  function signInEnded(end: 'done' | 'still') {
+    if (!signing) return
+    use.count('stuck', { on: 'sign_in', end, at_least_seconds: (Date.now() - signing.since) / 1000, at_least_presses: signing.presses })
+    if (end === 'done') signing = null
+  }
   let pending: PendingLogin | null = null
   let starting: Promise<PendingLogin> | null = null
   // What an update would cut short: a source being connected (WhatsApp is restarted for it), or a
@@ -1095,6 +1122,7 @@ export async function startNode(opts: NodeOpts) {
             if (pending === p) pending = null
             if (stopped) return
             log(`signed in as ${next.user?.name}`)
+            signInEnded('done')
             reload()
           },
           (e) => {
@@ -1541,13 +1569,13 @@ export async function startNode(opts: NodeOpts) {
       needMe()
       const s = runtime.state.settings()
       if (!s.calendar) return { freeBusy: null, note: 'No calendar is set up. The user can add one (an .ics link or file) with waffles_settings, calendar.' }
-      const cal = await loadCalendar(s.calendar)
-      if (!cal) throw new RpcError('calendar_unreadable', "The user's calendar couldn't be read just now.")
       const now = Date.now()
       const days = p.day ? daysNamed(String(p.day), now) : []
       if (p.day && !days.length) throw new RpcError('bad_request', 'day: a weekday, "today" or "tomorrow".')
       const n = Math.max(1, Math.min(Number(p.days) || 7, 14))
-      return { freeBusy: days.length ? freeBusyForDays(cal.busy, days, { now, workHours: s.workHours, recurring: cal.recurring }) : freeBusyText(cal.busy, { now, days: n, workHours: s.workHours, recurring: cal.recurring }) }
+      const cal = await runtime.calendar(Math.max(n, 7) + 1)
+      if (!cal) throw new RpcError('calendar_unreadable', "The user's calendar couldn't be read just now.")
+      return { freeBusy: days.length ? freeBusyForDays(cal.busy, days, { now, workHours: s.workHours, unsure: cal.unsure }) : freeBusyText(cal.busy, { now, days: n, workHours: s.workHours, unsure: cal.unsure }) }
     },
 
     // The owner said yes: the payload goes out as their message.
@@ -1883,7 +1911,15 @@ export async function startNode(opts: NodeOpts) {
           // Telegram: `password` is the account's two-step password, asked for after the code is scanned. To the bridge only.
           const telegramOpts = network === 'telegram' && p.password !== undefined ? { password: String(p.password) } : undefined
           connecting++
-          try { return { network, ...(await b.link(slackOpts || emailOpts || teamsOpts || waOpts || telegramOpts)) } } finally { connecting-- }
+          // Asked again while it is on, with nothing new to connect with: only a look (Slack's card). And Telegram's sign-in
+          // goes on when it is asked again, with the two-step password or without: the same try.
+          const was = b.current?.()?.status
+          if ((was !== 'linked' || slackOpts || waOpts) && !(network === 'telegram' && was === 'linking')) ended.connect.start(b.network)
+          try {
+            const r = await b.link(slackOpts || emailOpts || teamsOpts || waOpts || telegramOpts)
+            if (r.status === 'linking') ended.connect.signIn(b.network); else ended.connect.end(b.network, r.status || 'other')
+            return { network, ...r }
+          } catch (e) { ended.connect.fail(b.network, e); throw e } finally { connecting-- }
         }
         // Email accounts that sign in (Gmail): the page for the person's
         // browser comes back; the node does not open it (the sidebar or the CLI
@@ -1891,9 +1927,11 @@ export async function startNode(opts: NodeOpts) {
         if (op === 'connect') {
           const eb = b as typeof b & { connect?: (provider: string, o?: { hint?: string }) => Promise<{ url: string; done: Promise<{ address: string }> }> }
           if (!eb.connect) throw new RpcError('not_supported', `${NETWORK_NAME(network)} has no accounts to sign in to.`)
+          ended.connect.start(b.network)
           const { url, done } = await eb.connect(String(p.provider || 'gmail'), p.hint ? { hint: String(p.hint) } : {})
+            .catch((e) => { ended.connect.fail(b.network, e); throw e })
           mailSignIn = Date.now()
-          done.catch(() => {}).finally(() => { mailSignIn = 0 })
+          done.then(() => ended.connect.end(b.network, 'linked'), (e) => ended.connect.fail(b.network, e)).finally(() => { mailSignIn = 0 })
           return { network, provider: String(p.provider || 'gmail'), url }
         }
         if (op === 'disconnect') {
@@ -1931,6 +1969,7 @@ export async function startNode(opts: NodeOpts) {
       let opened = false
       if (p.open || (p.auto && mayAutoOpen())) {
         ;(opts.openUrl || openInBrowser)(link.verifyUrl)
+        if (p.open) signingIn()
         store.set('signin_opened_at', String(Date.now()))
         opened = true
       }
@@ -1941,7 +1980,7 @@ export async function startNode(opts: NodeOpts) {
       const linked: Json = {}
       // Bridges that are on, and ones that could be (WhatsApp is on this Mac but we aren't signed in yet).
       for (const [n, s] of Object.entries(bridgesState()) as [string, Json][]) if ((s.status && s.status !== 'unlinked') || s.available) linked[n] = s
-      return { version: VERSION, pid: process.pid, signedIn: !!me(), user: cfg.user ?? null, deviceId: cfg.deviceId ?? null, server: cfg.server, connected: conn.connected, seq: store.seq(), outbox: store.outbox().length, bridges: linked, busy: busyWith(), ...(me() ? { agent: runtime.status(), requests: { count: asks.count(), latest: asks.latest() ?? null } } : {}) }
+      return { version: VERSION, pid: process.pid, signedIn: !!me(), user: cfg.user ?? null, deviceId: cfg.deviceId ?? null, server: cfg.server, connected: conn.connected, seq: store.seq(), outbox: store.outbox().length, bridges: linked, busy: busyWith(), ...(ended.list.length ? { ended: ended.list } : {}), ...(me() ? { agent: runtime.status(), requests: { count: asks.count(), latest: asks.latest() ?? null } } : {}) }
     },
 
     // ── The always-on agent (agent/): the owner's controls ──
@@ -1996,9 +2035,15 @@ export async function startNode(opts: NodeOpts) {
     // Needs the turn's token; the runtime checks everything else.
     async agent_tool(p) {
       needMe()
+      const args = (p.args && typeof p.args === 'object' ? p.args : {}) as Json
+      const tool = String(p.tool), began = performance.now()
+      const used = (result: string, nothing = false) => { if (tool !== '_tools') use.count('tool_used', { app: 'waffles_agent', tool, ...toolPart(tool, args), by: 'ai', result, found: found(tool, result === 'ok', nothing), at_least_ms: performance.now() - began, connection: 'current' }) }
       try {
-        return await runtime.tool(p.turn, p.tool, (p.args && typeof p.args === 'object' ? p.args : {}) as Json)
+        const r = await runtime.tool(p.turn, p.tool, args)
+        used('ok', foundNothing(tool, r))
+        return r
       } catch (e) {
+        used((e as { code?: string }).code ?? 'other')
         if (e instanceof AgentError) throw new RpcError(e.code, e.message)
         throw e
       }
@@ -2079,6 +2124,16 @@ export async function startNode(opts: NodeOpts) {
 
     // The AI apps on this computer that can use Waffles, and adding it to one (ai-apps.ts): the
     // Windows app's setup. Only the installed Waffles does this: the entry names its own file.
+    // What was used, from the window's page, `waffles mcp` and the commands (used.ts): words of the list, or nothing.
+    async used(p) {
+      const facts = (p.facts && typeof p.facts === 'object' ? p.facts : {}) as Json
+      if (!FROM_OUTSIDE.has(p.event)) return { ok: false }
+      if (p.event === 'pressed' && facts.what === 'sign_in') signingIn()
+      // `waffles mcp` goes on as it was after an update, until its AI app is started again.
+      if (p.event === 'tool_used') facts.connection = p.version === VERSION ? 'current' : 'old'
+      use.count(p.event, facts)
+      return { ok: true }
+    },
     async ai_apps(p) {
       if (process.platform !== 'win32' || !/[\\/]wafflesd?\.exe$/i.test(process.execPath) || resolve(home) !== resolve(defaultHome())) throw new RpcError('not_supported', 'Only the installed Waffles for Windows does this.')
       const o = { home: homedir(), exe: joinPath(dirname(process.execPath), 'waffles.exe'), env: process.env }
@@ -2086,7 +2141,8 @@ export async function startNode(opts: NodeOpts) {
       if (op === 'status') return { apps: aiAppsStatus(o) }
       const app = String(p.app || '') as AiApp
       if (op !== 'connect' || !AI_APPS.includes(app)) throw new RpcError('bad_request', `op: status, or connect with app: ${AI_APPS.join(', ')}`)
-      try { return await connectAiApp(app, o) } catch (e) { throw new RpcError('ai_app_failed', (e as Error).message) }
+      const said = (result: string) => use.count('ai_app', { app: app.replace('-', '_'), result })
+      try { const r = await connectAiApp(app, o); said('connected'); return r } catch (e) { said('failed'); throw new RpcError('ai_app_failed', (e as Error).message) }
     },
 
     // waffles_settings (agent/settings.ts): the person's settings, for their
@@ -2253,8 +2309,35 @@ export async function startNode(opts: NodeOpts) {
     // Only what a model calls counts (a panel also calls some tools without its key: contacts, invite, files,
     // and a host calls waffles_inbox to open the panel).
     if (!from.person && (SESSION_METHODS.has(name) || (p.agent === true && (name === 'send' || name === 'send_file')))) lastSession = Date.now()
+    if (name === 'invite') return await invited(p, from, () => fn(p))
     // A file or a photo opens for an agent only in a chat it can see.
     return await fn(name === 'fetch_file' && !from.person ? { ...p, agent: true } : p)
+  }
+  async function invited(p: Json, from: CallFrom, make: () => unknown) {
+    const kind = (p.for ?? p.kind) === 'group' ? 'group_link' : isTier(p.tier) ? p.tier : 'not_chosen', by = !from.person ? 'ai' : p.by === 'terminal' ? 'terminal' : 'person'
+    const how = kind === 'group_link' ? 'group_link' : p.email ? 'email' : p.chat ? 'chat' : 'link'
+    try { const r = await make(); use.count('invite', { step: 'made', kind, how, by }); return r } catch (e) {
+      // An AI that hasn't asked yet how they know each other: the link comes with its next call.
+      if ((e as RpcError).code !== 'choose_level') use.count('invite', { step: 'failed', kind, how, by })
+      throw e
+    }
+  }
+  // Once a day: what is connected here, for the reports.
+  function daily() {
+    if (store.get('usage_day') === today()) return
+    store.set('usage_day', today())
+    const connected = NETWORKS.map((n) => ({ n, state: sourceState(bridges.get(n)?.current?.() ?? { network: n, status: 'unlinked' }) })).filter((x) => x.state)
+    const chats = store.chats() // not countsFor, which goes through every message
+    const people = me() ? new Set(chats.filter((c) => c.transport === 'waffles').flatMap((c) => (c.members || []) as string[])).size - 1 : 0
+    use.count('day', { signed_in: me() ? 'yes' : 'no', agent: me() && runtime.status().on ? 'on' : 'off', calendar: me() && runtime.status().calendar ? 'yes' : 'no', at_least_sources: connected.length, at_least_people: Math.max(0, people) })
+    for (const { n, state } of connected) {
+      const chosen = choice.choices.has(n) ? choice.summary(n) : undefined, here = chats.filter((c) => c.transport === n).length
+      use.count('source_day', { source: n, state, at_least_chats: chosen?.total ?? here, at_least_on: chosen?.connected ?? here })
+    }
+  }
+  function everyDay() {
+    try { daily() } catch (e) { log('usage:', (e as Error).message) }
+    later(everyDay, 30 * 60_000)
   }
   let lastSession = 0
   const SESSION_METHODS = new Set(['read', 'agent_send', 'propose', 'free_busy', 'person'])
@@ -2308,6 +2391,7 @@ export async function startNode(opts: NodeOpts) {
     store.set('sees_default_on', '1')
   }
   conn.start()
+  later(everyDay, opts.usageDayMs ?? 3 * 60_000) // when the sources have said how they are
 
   return {
     call,
@@ -2326,6 +2410,7 @@ export async function startNode(opts: NodeOpts) {
     subscribe(fn: (ev: Json) => void) { listeners.add(fn); return () => listeners.delete(fn) },
     async stop() {
       stopped = true
+      use.flush()
       runtime.stop()
       pending?.cancel()
       conn.stop()

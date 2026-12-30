@@ -38,6 +38,7 @@ import { collapsing } from './log'
 import { login, logout, openInBrowser } from './login'
 import { THIS, ensureHome, loadConfig, localToken, wafflesHome } from './paths'
 import { serverApi } from './server-api'
+import { commandUse } from './used'
 import { installService, isWindows, label as serviceLabel, lingerHint, serviceInstalled, startWindows, stopWindows, supervisorPid, uninstallService, unitName } from './service'
 
 const HELP = `Waffles: messages beside your agent (the command is waffles)
@@ -950,15 +951,16 @@ async function main() {
       // "group" is a level for one person too; without an address it is the link for a group chat.
       if (level === 'group' && !email) {
         if (!confirm) return say(`Whoever opens a group link is connected with you at once, up to 100 people. ${as}\n${again}`)
-        const { url } = await nodeRpc('invite', { for: 'group', ...(args.length ? { name: args.join(' ') } : {}), confirm })
+        const { url } = await nodeRpc('invite', { by: 'terminal', for: 'group', ...(args.length ? { name: args.join(' ') } : {}), confirm })
         return say(`Post this link in the group chat. Everyone who opens it joins you, up to 100 people:\n  ${url}\n\n${as}`)
       }
       if (email) {
         if (!confirm) return say(`This asks ${email} to connect with you. ${as}\n${again}`)
-        const { url } = await nodeRpc('invite', { tier: level, email, confirm })
+        const { url } = await nodeRpc('invite', { by: 'terminal', tier: level, email, confirm })
         return say(`Asked ${email}. If they use Waffles it's in their app now, and you're connected when they accept.\nIf they don't yet, send them this link; it works once they sign up with that address:\n  ${url}\n\n${as}`)
       }
       const { url } = await serverApi(cfg.server, cfg.deviceToken).invite({ tier: level })
+      linkFor = level
       return say(`Send this link to one person, in a private chat. It only works for them:\n  ${url}\n\n${as}`)
     }
     // Who is waiting for an answer (requests.ts). A yes lets someone in and a no lasts, so either takes --confirm.
@@ -1073,11 +1075,25 @@ async function main() {
     default:
       say(`Unknown command "${cmd}".\n`)
       say(HELP)
+      await counted(false)
       process.exit(1)
   }
 }
 
-main().catch((e) => {
+let linkFor = '' // `waffles invite` got a link from the server itself, for this kind of contact: the engine didn't see it
+// That this command was run, and whether it worked, for the app's reports (used.ts). Nobody waits long for it.
+async function counted(ok: boolean) {
+  const facts = commandUse(argv, ok)
+  if (!facts) return
+  const local = localClient({ home })
+  // A timer left behind would hold every command back until it is over.
+  let late: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([Promise.all([local.rpc('used', { event: 'command_used', facts }), linkFor && local.rpc('used', { event: 'invite', facts: { step: 'made', kind: linkFor, how: 'link', by: 'terminal' } })]).catch(() => {}), new Promise((r) => { late = setTimeout(r, 400) })])
+  clearTimeout(late)
+}
+
+main().then(() => counted(true), async (e) => {
   console.error((e as Error).message || e)
+  await counted(false)
   process.exit(1)
 })

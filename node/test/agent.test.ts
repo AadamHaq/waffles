@@ -22,7 +22,8 @@ import { localToken, saveConfig } from '../src/paths'
 import { claudeArgs, scriptedHarness, type Script, type TurnRun } from '../src/agent/harness'
 import { turnEnv } from '../src/agent/detect'
 import { figuresIn, inQuiet, mayReceive, promisesForOwner, saysWhatItLacks, unverifiedClaim, warrantsContext } from '../src/agent/rules'
-import { freeBusyText, parseIcs } from '../src/agent/calendar'
+import { freeBusyText } from '../src/agent/calendar'
+import { parseIcs } from '../src/agent/ics'
 import { fakeServer, type FakeServer } from './fake-server'
 
 delete process.env.WAFFLES_SERVER
@@ -161,7 +162,7 @@ describe('rules', () => {
     expect(promisesForOwner('Sam will send the deck; Jane has the sheet.', 'Jane Park')).toBeNull()
   })
   test('free/busy keeps times and drops titles', () => {
-    const { busy } = parseIcs(ics([[tomorrowAt(10), tomorrowAt(11)]]))
+    const { busy } = parseIcs(ics([[tomorrowAt(10), tomorrowAt(11)]]), Date.now(), Date.now() + 7 * 86400_000)!
     const text = freeBusyText(busy, { now: Date.now(), workHours: { start: 9, end: 18 } })
     expect(text).toContain('10:00–11:00')
     expect(text).not.toContain('Secret')
@@ -246,6 +247,37 @@ describe('value (a): agents enrich a human exchange', () => {
     expect(bob.runs.map((r) => r.kind).slice(-2).sort()).toEqual(['enrich', 'settle'])
     expect(agentMsgs(alice, chat).filter((m) => m.ts >= sent.ts)).toHaveLength(2)
     alice.model = nothing; bob.model = nothing
+  })
+
+  // Real models refused to say when the owner was free, because nothing told them they may (#162).
+  test('a turn is told it may pass on the times, only where the tier allows it, and never what an event is', async () => {
+    const chat = dmId(ALICE.id, BOB.id)
+    const cal = join(bob.home, 'cal.ics'); writeFileSync(cal, ics([[tomorrowAt(15), tomorrowAt(16)]]))
+    await bob.rpc('agent', { op: 'set', calendar: cal })
+    const ask = async (n: number) => {
+      const from = bob.runs.length
+      await alice.rpc('agent_send', { chat: BOB.id, text: `When is Bob free tomorrow? (${n})` })
+      return until(() => bob.runs.slice(from).find((r) => r.kind === 'reply'), 'the reply turn')
+    }
+    const kept = bob.node.store.get(`tier:${ALICE.id}`)
+    try {
+      for (const tier of ['close', 'team', 'group', 'acquaintance'] as const) {
+        bob.node.store.set(`tier:${ALICE.id}`, tier)
+        const t = await ask(['close', 'team', 'group', 'acquaintance'].indexOf(tier))
+        const may = tier === 'close' || tier === 'team'
+        expect(t.system.includes("already lets Alice Ames's agent have those times")).toBe(may)
+        expect(t.system.includes('never what an event is')).toBe(may)
+        expect(t.prompt.includes("Bob lets Alice Ames's agent have these times")).toBe(may)
+        // Bob's calendar itself is only in the prompt for those tiers (outside the chat, where earlier tests already said it).
+        const outsideTheChat = t.prompt.replace(/<data[\s\S]*?<\/data>/g, '')
+        expect(outsideTheChat.includes('15:00–16:00')).toBe(may)
+        expect(t.prompt).not.toContain('Secret board meeting')
+      }
+    } finally {
+      if (kept) bob.node.store.set(`tier:${ALICE.id}`, kept)
+      await bob.node.agent.idle(); await alice.node.agent.idle()
+    }
+    expect(agentMsgs(bob, chat).length).toBeGreaterThan(0)
   })
 
   test('a later word on the same exchange replaces the earlier line and suggestion instead of piling up', async () => {
@@ -754,8 +786,32 @@ describe('groups, conservatively (e2e-enrich bug 5)', () => {
     expect(bob.node.store.assists().some((a) => a.chatId === g && a.state === 'ready' && a.by === 'always-on')).toBe(true)
     expect(alice.node.store.assists().some((a) => a.chatId === g && a.state === 'ready')).toBe(true)
     expect(alice.node.store.assists().some((a) => a.chatId === g && a.sorted)).toBe(true)
+    // Each line of the exchange is put down to whoever's agent said it.
+    const said = alice.node.store.assists().find((a) => a.chatId === g && a.sorted)!.log.filter((l: any) => l.who === 'them').map((l: any) => [l.by.owner, l.text.split(' ')[0]])
+    expect(said.sort()).toEqual([[BOB.id, 'Bob'], [CARA.id, "Cara's"]].sort())
     // Bounded: the members' answers wake no further replies.
     expect(bob.runs.filter((r) => r.kind === 'reply' && r.prompt.includes('Launch crew'))).toHaveLength(1)
+    for (const r of all()) r.model = nothing
+  })
+
+  test("in a group, a question attached to a person's message is still a question; a reply to an agent is an answer", async () => {
+    const g = 'grp:launch'
+    const woken: string[] = []
+    for (const r of [bob, cara]) r.model = async (t) => { if (t.kind === 'reply') woken.push(r === bob ? 'bob' : 'cara') }
+    const say = async (from: typeof alice, text: string, replyTo: string) => { await from.node.call('agent_send', { chat: g, text, replyTo }, { person: false }); await until(() => [alice, bob, cara].every((r) => agentMsgs(r, g).some((m) => m.text === text)), text); await Promise.all(all().map((r) => r.node.agent.idle())) }
+    const human = async (from: typeof alice, text: string) => { await from.rpc('send', { chat: g, text }); return (await until(() => [alice, bob, cara].every((r) => humanMsgs(r, g).some((m) => m.text === text)) && humanMsgs(alice, g).find((m) => m.text === text), text) as { id: string }).id }
+    // Alice's own AI attaches its question to what Alice just wrote.
+    await say(alice, 'Which times suit your person?', await human(alice, 'when shall we rehearse?'))
+    expect(woken.sort()).toEqual(['bob', 'cara'])
+    // The same, attached to what Bob wrote.
+    woken.length = 0
+    await say(alice, 'Which times suit your person for that?', await human(bob, 'we should rehearse'))
+    expect(woken.sort()).toEqual(['bob', 'cara'])
+    // A reply to an agent's message is an answer, question mark or not: it wakes nobody's reply turn.
+    woken.length = 0
+    const q = agentMsgs(cara, g).find((m) => m.text === 'Which times suit your person for that?')!
+    await say(cara, 'Any time after 2, does that help?', q.id)
+    expect(woken).toEqual([])
     for (const r of all()) r.model = nothing
   })
 
@@ -765,6 +821,44 @@ describe('groups, conservatively (e2e-enrich bug 5)', () => {
     expect(r.freeBusy).not.toContain('Secret')
     expect((await bob.node.call('free_busy', { days: 14 }, { person: false }) as any).freeBusy).toMatch(/15:00–16:00/)
     expect((await dan.node.call('free_busy', {}, { person: false }) as any).freeBusy).toBeNull()
+  })
+
+  test('a calendar link that stops being a calendar: no times to anyone, in a group or alone, and the owner is told once', async () => {
+    const g = 'grp:launch', d = (x: Date) => `${x.getFullYear()}${String(x.getMonth() + 1).padStart(2, '0')}${String(x.getDate()).padStart(2, '0')}`
+    const first = new Date(asked); first.setDate(first.getDate() - 70)
+    const weekly = `BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Secret weekly\r\nDTSTART:${d(first)}T140000\r\nDTEND:${d(first)}T150000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n`
+    const site = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: (q) => new Response(q.url.endsWith('good') ? weekly : '<!doctype html><title>Sign in</title>') })
+    const before = bob.node.agent.state.settings().calendar
+    const prompts: string[] = []
+    bob.model = async (t) => { if (t.kind === 'reply') prompts.push(t.prompt) }
+    const ask = async (text: string) => {
+      prompts.length = 0
+      await alice.node.call('agent_send', { chat: g, text }, { person: false })
+      await until(() => prompts.length === 1, "Bob's turn in the group", 8000)
+      await alice.rpc('agent_send', { chat: BOB.id, text })
+      await until(() => prompts.length === 2, "Bob's turn alone", 8000)
+      await Promise.all(all().map((r) => r.node.agent.idle()))
+      return prompts.map((p) => p.replace(/<data[\s\S]*?<\/data>/g, ''))
+    }
+    const told = async () => (await bob.rpc('digest')).items.filter((x: any) => x.kind === 'calendar')
+    try {
+      await bob.rpc('agent', { op: 'set', calendar: `http://127.0.0.1:${site.port}/signin` })
+      for (const p of await ask(`When is Bob free on ${DAY}?`)) {
+        expect(p).toContain("can't be read just now")
+        expect(p).not.toMatch(/free in working hours|free otherwise|is free\)|- busy/)
+      }
+      expect(await told()).toHaveLength(1)
+      expect((await bob.rpc('agent')).calendarBroken).toBe(true)
+      await expect(bob.node.call('free_busy', {}, { person: false })).rejects.toThrow(/couldn't be read/)
+      // Working again: the weekly meeting is there, by both ways, and the note is gone.
+      await bob.rpc('agent', { op: 'set', calendar: `http://127.0.0.1:${site.port}/good` })
+      for (const p of await ask(`And when is Bob free on ${DAY} now?`)) { expect(p).toMatch(/busy [^\n]*14:00–15:00/); expect(p).not.toContain('Secret') }
+      expect(await told()).toHaveLength(0)
+      expect((await bob.rpc('agent')).calendarBroken).toBeUndefined()
+    } finally {
+      await bob.rpc('agent', { op: 'set', calendar: before || '' })
+      site.stop(true); bob.model = nothing
+    }
   })
 
   test('in a group nothing is volunteered: a human message wakes no agent, an acquaintance member gets no free/busy', async () => {

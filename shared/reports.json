@@ -1,0 +1,241 @@
+{
+  "about": "Everything the Mac, Windows and Linux apps can report while \"Share usage data\" is on. While it is off they report nothing. An event or a fact that is not in here cannot be sent. Of a fact with words, one of these words goes out; a word that is not here becomes \"other\". Of a fact with numbers, the highest of these numbers that was reached goes out. Of each event at most twenty a day go out, or as many as its \"most\" says. Beside that only the app's version and build, the system and its version in digits and dots, which Linux it is, and an ID.",
+  "id": "copy",
+  "about id": "start: a random ID, new each time the app starts. copy: a random ID that this copy of the app keeps.",
+  "about until_told": "Who had the switch on before the apps could tell more than these is shown one line about it first (ui/src/desktop.js). Until it was on their screen only these are sent, with the version and an ID that is new at each start, as Waffles 0.3.0 did.",
+  "until_told": ["windows_setup_completed", "mac_setup_completed", "windows_app_started", "mac_app_started", "windows_overlay_toggled", "mac_overlay_toggled"],
+  "to": "https://eu.i.posthog.com/i/v0/e/",
+  "key": "phc_WYptPe3ouS3hMDDMFp28qGbI9UcbyZOM6aO8IYMvVBn",
+  "linux": ["ubuntu", "debian", "fedora", "linuxmint", "pop", "zorin", "elementary", "arch", "manjaro", "endeavouros", "opensuse-tumbleweed", "opensuse-leap", "nixos", "rhel", "rocky", "almalinux", "kali", "other"],
+  "events": {
+    "windows_setup_completed": { "means": "Continue was pressed on Welcome", "facts": {} },
+    "mac_setup_completed": { "means": "Continue was pressed on Welcome", "facts": {} },
+    "windows_app_started": { "means": "the app started", "facts": {} },
+    "mac_app_started": { "means": "the app started", "facts": {} },
+    "linux_app_started": { "means": "the app started", "facts": {} },
+    "windows_overlay_toggled": { "means": "the overlay was switched on or off", "facts": {} },
+    "mac_overlay_toggled": { "means": "the overlay was switched on or off", "facts": {} },
+    "setup_step": {
+      "means": "how far somebody got the first time. The Mac app has no page for the chat apps (apps), and the Linux app only has browser and signed_in",
+      "facts": { "step": ["welcome", "browser", "signed_in", "apps", "ai", "done"] }
+    },
+    "window_stuck": {
+      "means": "the window was open and had nothing to show, or did not answer: waiting for the engine (starting), an empty page (blank), a page that does not answer (page), or the app itself (app)",
+      "facts": { "how": ["starting", "blank", "page", "app"], "at_least_seconds": [5, 15, 60] }
+    },
+    "page_ended": {
+      "means": "the process that draws the window ended",
+      "facts": { "why": ["crashed", "out_of_memory", "ended", "other"] }
+    },
+    "engine_ended": {
+      "means": "the engine ended by itself, or could not start: with which code, after how long, and for which time since the app started",
+      "facts": {
+        "code": ["0", "1", "c0000005", "c000001d", "c0000017", "c000007b", "c00000fd", "c0000135", "c0000409", "sigill", "sigtrap", "sigabrt", "sigbus", "sigkill", "sigsegv", "sigterm", "missing", "blocked", "other"],
+        "at_least_seconds": [0, 10, 60, 3600],
+        "times": [1, 2, 3]
+      }
+    },
+    "connect": {
+      "means": "a chat source was connected, or was not and why",
+      "facts": {
+        "source": ["whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram"],
+        "result": [
+          "linked", "needs_token", "not_set_up", "not_supported", "bridge_failed",
+          "wa_not_installed", "wa_not_signed_in", "wa_no_messages", "wa_needs_access", "wa_needs_app", "wa_needs_key", "wa_db_unreadable", "wa_read_failed", "wa_link_failed", "wa_key_not_found",
+          "wa_capture_still_running", "wa_capture_no_app", "wa_capture_signed_out", "wa_capture_missed", "wa_capture_unreadable",
+          "wa_web_not_found", "wa_web_not_signed_in", "wa_web_needs_key", "wa_web_key_not_found", "wa_web_capture_unreadable", "wa_web_db_unreadable", "wa_web_read_failed",
+          "slack_needs_access", "slack_needs_app", "slack_desktop_unreadable", "slack_link_failed", "slack_read_failed", "slack_which_workspace", "slack_wrong_token", "slack_bad_app_token", "slack_missing_scope", "slack_no_socket", "slack_signed_out", "slack_denied", "slack_rate_limited", "slack_offline", "slack_unavailable", "slack_api_error",
+          "teams_needs_access", "teams_needs_app", "teams_not_found", "teams_no_account", "teams_unreadable", "teams_read_failed", "teams_not_configured", "teams_needs_admin", "teams_blocked", "teams_forbidden", "teams_personal_account", "teams_cancelled", "teams_signin_timeout", "teams_signin_failed", "teams_signed_out", "teams_offline",
+          "discord_needs_access", "discord_needs_app", "discord_not_found", "discord_no_messages", "discord_unreadable", "discord_read_failed",
+          "imessage_needs_access", "imessage_needs_app", "imessage_not_set_up", "imessage_db_unreadable", "imessage_link_failed", "imessage_read_failed",
+          "telegram_not_set_up", "telegram_link_failed", "telegram_read_failed", "telegram_cancelled", "telegram_signed_out", "telegram_offline", "telegram_unreachable",
+          "mail_needs_app", "mail_not_set_up", "mail_db_unreadable", "mail_unknown_format", "mail_link_failed", "mail_read_failed",
+          "gmail_not_configured", "gmail_no_accounts", "gmail_declined", "gmail_timeout", "gmail_no_refresh", "gmail_no_profile", "gmail_connect_failed", "gmail_reconnect",
+          "other"
+        ],
+        "at_least_seconds": [0, 10, 30, 60, 180]
+      }
+    },
+    "first_import": {
+      "means": "the messages of a source came in for the first time: roughly how many, and how long after it was connected (Telegram: after its first chat was switched on)",
+      "facts": {
+        "source": ["whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram"],
+        "at_least_messages": [0, 1, 1000, 10000, 100000],
+        "at_least_seconds": [0, 10, 60, 300, 1800]
+      }
+    },
+    "update_found": { "means": "a newer version is out for this computer", "facts": {} },
+    "update_installed": { "means": "the app started as the newer version", "facts": {} },
+    "update_failed": {
+      "means": "a newer version could not be looked for, fetched or put in, and where it stopped",
+      "facts": { "why": ["list", "system", "download", "size", "checksum", "unpack", "signature", "disk", "start", "replace", "not_installed", "other"] }
+    },
+    "ai_app": {
+      "means": "an AI app was connected on Windows, or was not",
+      "facts": {
+        "app": ["claude_desktop", "claude_code", "codex", "other"],
+        "result": ["connected", "failed"]
+      }
+    },
+    "stuck": {
+      "means": "something only the person can do in the system's settings or their browser: how it ended, after how long, and how often they pressed the button for it. still: not done after three minutes",
+      "facts": {
+        "on": ["accessibility", "disk_access", "sign_in"],
+        "end": ["done", "gave_up", "still"],
+        "at_least_seconds": [0, 10, 30, 60, 180, 600, 1800],
+        "at_least_presses": [0, 1, 2, 3, 5]
+      }
+    },
+    "source_trouble": {
+      "means": "nothing new comes in from a connected chat app, and why. Each once a day",
+      "most": 60,
+      "facts": {
+        "source": ["whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram"],
+        "why": ["wa_not_installed", "wa_not_signed_in", "wa_no_messages", "wa_needs_access", "wa_needs_app", "wa_needs_key", "wa_db_unreadable", "wa_read_failed", "wa_link_failed", "wa_key_not_found", "wa_capture_still_running", "wa_capture_no_setting", "wa_capture_no_app", "wa_capture_signed_out", "wa_capture_missed", "wa_capture_unreadable", "wa_web_not_found", "wa_web_not_signed_in", "wa_web_needs_key", "wa_web_key_not_found", "wa_web_capture_unreadable", "wa_web_db_unreadable", "wa_web_read_failed", "slack_needs_access", "slack_needs_app", "slack_desktop_unreadable", "slack_link_failed", "slack_read_failed", "slack_which_workspace", "slack_wrong_token", "slack_bad_app_token", "slack_missing_scope", "slack_no_socket", "slack_signed_out", "slack_denied", "slack_rate_limited", "slack_offline", "slack_unavailable", "slack_api_error", "teams_needs_access", "teams_needs_app", "teams_not_found", "teams_no_account", "teams_unreadable", "teams_read_failed", "teams_not_configured", "teams_needs_admin", "teams_blocked", "teams_forbidden", "teams_personal_account", "teams_cancelled", "teams_signin_timeout", "teams_signin_failed", "teams_signed_out", "teams_offline", "discord_needs_access", "discord_needs_app", "discord_not_found", "discord_no_messages", "discord_unreadable", "discord_read_failed", "imessage_needs_access", "imessage_needs_app", "imessage_not_set_up", "imessage_db_unreadable", "imessage_link_failed", "imessage_read_failed", "telegram_not_set_up", "telegram_link_failed", "telegram_read_failed", "telegram_cancelled", "telegram_signed_out", "telegram_offline", "telegram_unreachable", "mail_needs_app", "mail_not_set_up", "mail_db_unreadable", "mail_unknown_format", "mail_link_failed", "mail_read_failed", "gmail_not_configured", "gmail_no_accounts", "gmail_declined", "gmail_timeout", "gmail_no_refresh", "gmail_no_profile", "gmail_connect_failed", "gmail_reconnect", "wa_app_closed", "wa_quiet", "wa_port_open", "wa_key_changed", "slack_app_closed", "slack_reconnecting", "slack_desktop_gone", "teams_app_closed", "teams_throttled", "discord_app_closed", "imessage_app_closed", "mail_app_closed", "mail_signed_out", "other"]
+      }
+    },
+    "day": {
+      "means": "once a day while the engine runs: whether somebody is signed in, whether the always-on agent is on, whether it has a calendar to look at, and roughly how many chat apps are connected and how many people they know on Waffles",
+      "facts": {
+        "signed_in": ["yes", "no"],
+        "agent": ["on", "off"],
+        "calendar": ["yes", "no"],
+        "at_least_sources": [0, 1, 2, 3, 4, 5, 6, 7],
+        "at_least_people": [0, 1, 2, 3, 5, 10, 20, 50]
+      }
+    },
+    "source_day": {
+      "means": "once a day for each chat app that is connected, or that stopped by itself: how it is, roughly how many chats it has, and how many of them are switched on",
+      "most": 60,
+      "facts": {
+        "source": ["whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram"],
+        "state": ["getting_messages", "coming_in", "app_closed", "trouble", "signed_out"],
+        "at_least_chats": [0, 1, 5, 10, 20, 50, 100, 200, 500, 1000],
+        "at_least_on": [0, 1, 5, 10, 20, 50, 100, 200, 500, 1000]
+      }
+    },
+    "window_opened": {
+      "means": "the chats were brought to the front, in the app's window or a browser",
+      "most": 200,
+      "facts": {
+        "place": ["window", "browser"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "visit": {
+      "means": "the chats were put away again, or were open for half an hour: how long somebody was busy in them, and how often they pressed something",
+      "most": 200,
+      "facts": {
+        "place": ["window", "browser"],
+        "at_least_seconds": [0, 10, 30, 60, 180, 600, 1200],
+        "at_least_presses": [0, 1, 2, 3, 5, 10, 20, 50]
+      }
+    },
+    "shown": {
+      "means": "a page instead of the chats: asking to sign in, or saying that Waffles does not answer; or a search in the window that found nothing",
+      "facts": {
+        "what": ["sign_in", "not_answering", "nothing_found", "other"]
+      }
+    },
+    "pressed": {
+      "means": "a button in the window, and how often within a minute",
+      "most": 500,
+      "facts": {
+        "place": ["window", "browser"],
+        "what": ["new_chat", "invite", "invite_level", "invite_group", "take_back_invite", "requests", "request_yes", "request_no", "not_them", "account", "account_change", "copy", "message_someone", "search", "source_filter", "more_chats", "archived", "older_messages", "react", "reply", "send", "attach", "open_file", "open_photo", "approve", "dismiss", "watch_agent", "ai_sees", "person", "change_level", "agent_share", "digest", "connect_whatsapp", "connect_slack", "connect_teams", "connect_discord", "connect_email", "connect_imessage", "connect_telegram", "disconnect_slack", "choose_chats", "save_chats", "settings", "setting_switched", "check_update", "install_update", "pause", "resume", "connect_ai", "permissions", "year", "calendar", "add_calendar", "remove_calendar", "agent_switched", "sign_in", "open_link"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "chat_opened": {
+      "means": "a chat was opened: from which app, and whether it is with one person or a group",
+      "most": 200,
+      "facts": {
+        "place": ["window", "browser"],
+        "source": ["waffles", "whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram"],
+        "kind": ["one", "group"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "window_failed": {
+      "means": "something pressed in the window did not work: what, and the kind of error",
+      "most": 200,
+      "facts": {
+        "doing": ["approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "mark_read", "messages", "bridge", "send", "send_file", "fetch_file", "create_chat", "set_tier", "contacts", "person", "invite", "settings", "state", "sync", "wrapped", "other"],
+        "why": ["not_signed_in", "offline", "node_down", "node_too_old", "starting", "needs_confirm", "needs_person", "needs_shown", "sees_off", "choose_level", "own_email", "bad_email", "slow_down", "already_connected", "invite_expired", "no_chat", "no_contact", "no_assist", "no_photo", "not_found", "not_set_up", "not_supported", "not_ready", "not_linked", "read_only", "changed", "importing", "bad_request", "bad_file", "too_long", "too_large", "cannot_run", "calendar_unreadable", "ai_app_failed", "panel_stale", "unknown_method", "other"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "page_error": {
+      "means": "an error in the window's own code",
+      "facts": {
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "invite": {
+      "means": "inviting somebody: asked for one, got it, copied it, opened WhatsApp or email with it, or did not get one; for which kind of contact; as a link, by email, from a chat or for a group; and whether the person, their AI or the command line did it",
+      "most": 200,
+      "facts": {
+        "step": ["asked", "made", "copied", "opened", "failed"],
+        "kind": ["not_chosen", "close", "team", "group", "acquaintance", "group_link"],
+        "how": ["not_chosen", "link", "email", "chat", "group_link"],
+        "by": ["person", "ai", "terminal"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "tool_used": {
+      "means": "an AI app used one of the Waffles tools: which one, which part of it, for which chat app, whether it worked and found something, about how long it took, and whether the AI app still runs the Waffles from before an update. Never what was asked or answered",
+      "most": 500,
+      "facts": {
+        "app": ["claude_desktop", "claude_code", "codex", "chatgpt", "cursor", "windsurf", "opencode", "pi", "gemini", "copilot", "zed", "goose", "hermes", "openclaw", "waffles_agent", "other"],
+        "tool": ["panel", "inbox", "read", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
+        "part": ["none", "all", "unread", "since", "search", "person", "latest", "before", "after", "between", "new", "reply", "to_person", "to_agent", "text", "link", "file", "event", "guide", "read", "chats", "change_chats", "change_agent", "change_calendar", "change_overlay", "change_more", "unlink", "connect", "disconnect", "close", "team", "group", "acquaintance", "group_link", "take_back", "yes", "no", "one", "rename", "remove_computer", "new_group", "leave_group", "open", "other"],
+        "source": ["none", "any", "waffles", "whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram", "other"],
+        "by": ["ai", "panel"],
+        "result": ["ok", "not_signed_in", "offline", "node_down", "node_too_old", "starting", "needs_confirm", "needs_person", "needs_shown", "sees_off", "choose_level", "own_email", "bad_email", "slow_down", "already_connected", "invite_expired", "no_chat", "no_contact", "no_assist", "no_photo", "not_found", "not_set_up", "not_supported", "not_ready", "not_linked", "read_only", "changed", "importing", "bad_request", "bad_file", "too_long", "too_large", "cannot_run", "calendar_unreadable", "ai_app_failed", "panel_stale", "unknown_method", "other"],
+        "found": ["something", "nothing", "not_looking"],
+        "at_least_ms": [0, 100, 300, 1000, 3000, 10000, 30000],
+        "connection": ["current", "old"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    },
+    "ai_retried": {
+      "means": "an AI app used the same tool again and again, one after the other: because it failed, because it found nothing, or with the very same question; how many calls it made, and how the last one went",
+      "most": 200,
+      "facts": {
+        "app": ["claude_desktop", "claude_code", "codex", "chatgpt", "cursor", "windsurf", "opencode", "pi", "gemini", "copilot", "zed", "goose", "hermes", "openclaw", "waffles_agent", "other"],
+        "tool": ["panel", "inbox", "read", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
+        "why": ["failed", "nothing", "same_question"],
+        "ended": ["worked", "nothing", "failed"],
+        "at_least_calls": [2, 3, 5, 10, 20]
+      }
+    },
+    "setup_did": {
+      "means": "one step of the first setup: on which of its pages, what was done, for which app, the how manyth step it was, and how long after the one before. What was done on Welcome is told only after Continue, with the switch on",
+      "most": 200,
+      "facts": {
+        "page": ["welcome", "apps", "ai"],
+        "did": ["opened", "privacy", "terms", "disk_access", "accessibility", "connect", "look_again", "overlay_on", "overlay_off", "continue", "back", "finish", "closed"],
+        "which": ["none", "whatsapp", "slack", "discord", "teams", "claude_desktop", "claude_code", "codex", "other"],
+        "at_least_nth": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50],
+        "at_least_seconds": [0, 1, 3, 10, 30, 60, 180, 600]
+      }
+    },
+    "uninstalled": {
+      "means": "Waffles was removed with its uninstaller, on Windows or Linux, and why, if the person chose to say",
+      "facts": {
+        "why": ["did_not_work", "could_not_connect", "hard_to_set_up", "not_useful", "privacy", "only_trying", "another_reason", "skipped", "not_asked"]
+      }
+    },
+    "command_used": {
+      "means": "a waffles command was run: which one, which part of it, by a person, an AI or a script, and whether it worked",
+      "most": 200,
+      "facts": {
+        "command": ["open", "status", "login", "logout", "contacts", "invite", "requests", "accept", "account", "whatsapp", "slack", "teams", "discord", "imessage", "telegram", "email", "service", "agent", "settings", "wrapped", "digest", "help", "other"],
+        "part": ["none", "link", "unlink", "status", "reimport", "unlock", "inspect", "manifest", "chats", "groups", "connect", "disconnect", "install", "uninstall", "restart", "stop", "on", "off", "log", "set", "tell", "picture", "audit", "share", "read", "guide", "change", "facts", "add", "clear", "seen", "whatsapp", "close", "team", "group", "acquaintance", "yes", "no", "name", "remove", "open", "other"],
+        "by": ["person", "ai", "script"],
+        "result": ["ok", "failed"],
+        "at_least_times": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 30, 50, 100]
+      }
+    }
+  }
+}

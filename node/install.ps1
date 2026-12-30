@@ -91,6 +91,13 @@ function Install-Waffles {
   # ── Uninstall ───────────────────────────────────────────────────────────
   if ($Uninstall) {
     Say 'Removing Waffles from this computer...'
+    # The app says that it goes, if you share usage data (win-app/Leaving.cs), and asks nothing here:
+    # who runs this is in the terminal, and it must not wait for a window. One from before that
+    # would open instead, so its file is looked at for the word (.NET keeps words as two bytes a letter).
+    $App = Join-Path $Bin 'WafflesApp.exe'
+    if ($Usual -and (Test-Path $App) -and [Text.Encoding]::GetEncoding(28591).GetString([IO.File]::ReadAllBytes($App)).Contains([string]::Join([string][char]0, [char[]]'--uninstalling'))) {
+      Step 'say that it goes, if you share usage data' { try { $p = Start-Process $App '--uninstalling --quiet' -PassThru; if (-not $p.WaitForExit(10000)) { $p.Kill() } } catch {} }
+    }
     if (Test-Path $Exe) { Step "run: waffles service uninstall" { Waffles service uninstall | Out-Null } }
     elseif (Test-Path (Join-Path $Bin 'waffles.exe')) { Step "run: waffles service uninstall" { & (Join-Path $Bin 'waffles.exe') service uninstall | Out-Null } }
     $claude = Find-Claude

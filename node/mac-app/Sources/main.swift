@@ -135,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     if AppConfig.isDefaultHome && !AppConfig.args.contains("--self-check") &&
         !FileManager.default.fileExists(atPath: AppConfig.home + "/node.db") &&
-        UserDefaults.standard.object(forKey: Usage.key) == nil {
+        UserDefaults.standard.object(forKey: Reports.key) == nil {
       awaitingSetup = true
       return showSetup()
     }
@@ -143,18 +143,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
   }
 
   private var awaitingSetup = false
+  private var signedIn: Bool? // the last the node said of it
   private var setup: NSWindow?
   @objc private func showSetup() {
     if setup == nil {
       let view = Welcome(first: awaitingSetup) { [weak self] sharing in
         guard let self else { return }
-        UserDefaults.standard.set(sharing && Usage.available, forKey: Usage.key)
+        Reports.share(sharing)
         self.setup?.orderOut(nil)
         self.setup = nil
         if self.awaitingSetup {
           self.awaitingSetup = false
           UserDefaults.standard.set(true, forKey: "offerConnector")
-          Usage.capture(.setup)
+          Reports.send("mac_setup_completed")
+          Setup.reached("welcome")
           UserDefaults.standard.set(true, forKey: "showWindowOnce")
           self.startCapture()
         }
@@ -181,7 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
   }
 
   private func startCapture() {
-    if !AppConfig.args.contains("--self-check") { Usage.capture(.launch) }
+    if !AppConfig.args.contains("--self-check") { Reports.send("mac_app_started") }
+    Reports.listen()
     node.start()
     updater.start()
     // The overlay on WhatsApp, Slack, Discord and Teams (Overlay.swift): off unless the person turned it on.
@@ -273,7 +276,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     UserDefaults.standard.removeObject(forKey: "offerConnector")
     if main?.isVisible != true { showWindow() }
     guard let parent = main?.window, parent.attachedSheet == nil else { return }
+    Setup.reached("ai")
     let view = Connect { [weak parent] in
+      Setup.reached("done")
       if let sheet = parent?.attachedSheet { parent?.endSheet(sheet) }
     }
     let sheet = NSWindow(contentViewController: NSHostingController(rootView: view))
@@ -300,6 +305,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
   private func refresh() {
     defer { offerConnector(); main?.showDesktop(desktopState()) }
+    if let now = node.health?.signedIn {
+      if signedIn == false, now { Setup.reached("signed_in") }
+      signedIn = now
+    }
     if case .failed = updater.phase { main?.endUpdating() }
     main?.update(node: node)
     requests.tell((node.status?["requests"] as? [String: Any])?["latest"] as? [String: Any], inFront: main?.window.isKeyWindow == true)
@@ -530,7 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     if AppConfig.isDefaultHome { buttons.append(["id": "connect", "label": "Connect your AI…"]) }
     buttons.append(["id": "permissions", "label": "Permissions & usage…"])
     if !node.external, node.state == .running { buttons.append(["id": "pause", "label": "Pause Waffles"]) }
-    return ["version": AppConfig.version, "build": AppConfig.build, "update": update, "switches": switches, "buttons": buttons]
+    return ["version": AppConfig.version, "build": AppConfig.build, "update": update, "switches": switches, "buttons": buttons, "usageNew": Reports.hasNews]
   }
 
   // A press in the page. Each switch says which way it should be, so a second press can't undo the first.
@@ -544,6 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
       case "overlay": if let o = overlay, o.setting.on != on { toggleOverlay() }
       case "autoUpdate": if updater.automatic != on { updater.automatic = on }
       case "login": if startsAtLogin != on { toggleLogin() }
+      case "usage": Reports.share(on)
       default:
         guard id.hasPrefix("overlay:"), let a = ChatApp(rawValue: String(id.dropFirst("overlay:".count))), let o = overlay else { return }
         var s = o.setting
@@ -557,6 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
       case "check": checkUpdate()
       case "connect": showConnector()
       case "permissions": showSetup()
+      case "usageSeen": Reports.tellThem()
       case "pause": if node.state == .running, !node.external { node.pause() }
       default: return
       }
@@ -615,7 +626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     guard let o = overlay else { return }
     var s = o.setting
     s.on.toggle()
-    Usage.capture(.overlay)
+    Reports.send("mac_overlay_toggled")
     o.set(s)
   }
   @objc private func toggleOverlayApp(_ item: NSMenuItem) {

@@ -46,6 +46,7 @@ final class OverlayPermissionController: NSObject, NSWindowDelegate {
   static let paneURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
   private var window: NSWindow?
   private var timer: Timer?
+  private var asked: Asked?
   var onGranted: (() -> Void)?
 
   var isVisible: Bool { window?.isVisible ?? false }
@@ -53,6 +54,7 @@ final class OverlayPermissionController: NSObject, NSWindowDelegate {
   func show() {
     if AXRead.trusted { return }
     if window == nil { build() }
+    if asked == nil { asked = Asked("accessibility") }
     NSApp.activate(ignoringOtherApps: true)
     window?.center()
     window?.makeKeyAndOrderFront(nil)
@@ -60,6 +62,7 @@ final class OverlayPermissionController: NSObject, NSWindowDelegate {
     // Closes by itself once it's switched on.
     timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
       guard let self, AXRead.trusted else { return }
+      self.told(done: true)
       self.close()
       self.onGranted?()
     }
@@ -71,7 +74,10 @@ final class OverlayPermissionController: NSObject, NSWindowDelegate {
     window?.orderOut(nil)
   }
 
+  private func told(done: Bool) { asked?.end(done: done); asked = nil }
+
   func windowWillClose(_ notification: Notification) {
+    told(done: AXRead.trusted)
     timer?.invalidate()
     timer = nil
   }
@@ -183,6 +189,7 @@ final class OverlayPermissionController: NSObject, NSWindowDelegate {
   // The person pressed it: macOS may first ask whether Waffles may use
   // Accessibility (that question also puts Waffles in the list), then the list opens.
   @objc private func openSettings() {
+    asked?.pressed()
     _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
     NSWorkspace.shared.open(Self.paneURL)
   }

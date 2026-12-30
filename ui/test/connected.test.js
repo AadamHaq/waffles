@@ -27,6 +27,7 @@ async function show(call, seed = {}) {
     foot: () => [text('.bridge-line'), parts.get('.ask-here').hidden ? '' : text('.ask-here')],
     press: async (d) => { const b = { dataset: d, matches: () => false, closest: (s) => (s === '.menu' ? null : b) }; root.on.click({ target: b }); await Bun.sleep(5) },
     card: () => text('.linkv'),
+    html: (s) => parts.get(s).innerHTML,
   }
 }
 
@@ -108,4 +109,14 @@ test('a chat that counts as somebody it isn\'t with: "Not them?" asks, a no take
   expect(await drawn(back)).toEqual([back, ''])
   await w.event({ type: 'linked', chatId: MUM, user: null }); await w.event({ type: 'linked', chatId: MUM, user: 'ben' })
   expect(await drawn(with_(ben))).toEqual([with_(ben), ''])
+})
+
+test('a suggestion that waits can be seen, and sent, also where only the AIs have spoken and when its message is further up', async () => {
+  const suggestion = (msgId) => ({ a_1: { id: 'a_1', chatId: 'dm:finn', msgId, owner: 'me', state: 'ready', agents: [{ owner: 'me', harness: 'claude' }], log: [], startedAt: 1, proposal: { label: 'Say yes to Thursday?', action: 'Send', payload: { kind: 'text', text: 'Thursday works' } } } })
+  const said = [{ id: 'm1', from: 'u_finn', ts: 1, text: 'Hi Robin' }, { id: 'm2', from: 'u_finn', ts: 2, text: 'Thursday?' }]
+  for (const [msgId, messages] of [[null, []], ['between-the-ais', []], [null, said], ['further-up', said], ['m1', said]]) {
+    const w = await show(async () => null, { users: [{ id: 'me', name: 'Robin' }, { id: 'u_finn', name: 'Finn' }], chats: [{ id: 'dm:finn', transport: 'waffles', kind: 'dm', title: 'Finn', members: ['me', 'u_finn'], unread: {}, sees: { me: true } }], messages: { 'dm:finn': messages }, assists: suggestion(msgId) })
+    await w.press({ chat: 'dm:finn' })
+    expect([msgId, w.html('.msgs').split('data-approve="a_1"').length - 1]).toEqual([msgId, 1])
+  }
 })

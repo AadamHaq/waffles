@@ -22,6 +22,7 @@ import { machineWord } from './sources.js'
 // signed out or unreachable, calling onWaiting(err, { openLink }) each time,
 // so a sign-in finishing elsewhere just makes the sidebar appear.
 import { createStore, unwrap } from './store.js'
+import { teller } from './used.js'
 
 const params = new URLSearchParams(location.search)
 
@@ -112,7 +113,15 @@ export async function connectLocal(cfg, { onWaiting } = {}) {
   const root = cfg.base || ''
   // panel: the node's panel key (api.ts), for what only the person may do.
   const headers = { 'content-type': 'application/json', 'x-waffles-token': cfg.token || '', ...(cfg.panel ? { 'x-waffles-panel': cfg.panel } : {}) }
+  const tell = teller(cfg)
+  // What didn't work, and the kind of error; not what the window asks by itself.
   async function call(method, p = {}) {
+    try { return await ask(method, p) } catch (e) {
+      if (!['state', 'sync', 'typing', 'mark_read'].includes(method) && !(method === 'bridge' && (p.op || 'status') === 'status') && e.code !== 'offline') tell('window_failed', { doing: method, why: e.code || 'other' })
+      throw e
+    }
+  }
+  async function ask(method, p) {
     let res
     try {
       res = await fetch(`${root}/rpc`, { method: 'POST', headers, body: JSON.stringify({ method, params: withShown(store.state, method, p) }) })

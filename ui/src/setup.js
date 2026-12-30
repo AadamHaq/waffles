@@ -5,7 +5,8 @@
 // It holds no token and calls nothing itself. It asks the app, which does it:
 //   page → app   chrome.webview.postMessage:
 //                {op: 'hello'}                          send me the state
-//                {op: 'continue', share}                Welcome is done; share usage data or not
+//                {op: 'continue', share, steps}         Welcome is done; share usage data or not, and what was done there
+//                {op: 'did', steps}                     what was done here (setup_did in shared/reports.json), for the reports
 //                {op: 'source', network, link}          look at a chat app, or connect it
 //                {op: 'ai', app?}                       look at the AI apps, or connect one
 //                {op: 'overlay', app?, on}              the overlay, or one app's part of it
@@ -59,7 +60,7 @@ export function aiRow([id, name, logo], s = { busy: 'look' }) {
 
 export function setupHTML(st) {
   if (st.page === 'welcome') return `<div class="in"><div class="hero"><div class="wm">${WORDMARK}</div><h1>Your chats and your agents, <em>in one place</em></h1><p>Waffles brings WhatsApp, Slack, Discord and Teams together on this PC, so your AI can help with them.</p><button class="pri big" data-continue="1">Continue</button>${st.failed ? `<p class="bad" role="alert">${esc(st.failed)}</p>` : ''}</div></div>
-    <footer><div class="use">${sw('share', st.share, 'Share usage data')}<span aria-hidden="true">Share usage data</span><span class="dim">Never your messages</span></div><nav><button class="a" data-open="privacy">Privacy policy</button><button class="a" data-open="terms">Terms</button></nav></footer>`
+    <footer><div class="use">${sw('share', st.share, 'Share usage data')}<span aria-hidden="true">Share usage data</span><span class="dim">What you use and what goes wrong. Never your messages</span></div><nav><button class="a" data-open="privacy">Privacy policy</button><button class="a" data-open="terms">Terms</button></nav></footer>`
   if (st.page === 'ai') return `<div class="in"><div class="step"><small>Step 2 of 2</small><h1>Connect your <em>AI</em></h1><p>Let it search your chats and help you reply. You decide what it can see.</p><ul class="rows">${AIS.map((a) => aiRow(a, st.ai?.[a[0]])).join('')}</ul></div></div>
     <footer><button class="txt" data-page="apps">Back</button><button class="pri" data-done="1">Open Waffles</button></footer>`
   return `<div class="in"><div class="step"><small>Step 1 of 2</small><h1>Connect your <em>apps</em></h1><p>Waffles gets the messages from the apps already on this PC.</p><ul class="rows">${SOURCES.map((s) => sourceRow(s, st.sources?.[s[0]])).join('')}</ul>${overlayHTML(st.overlay)}</div></div>
@@ -70,6 +71,16 @@ export function mountSetup(root, win) {
   const app = win.chrome?.webview
   const send = (m) => app?.postMessage(m)
   const st = { page: null, share: false, overlay: { on: false, apps: {} }, sources: {}, ai: {} }
+
+  // Each step of the setup: what was pressed, and how long after the step before. The app tells it only while "Share usage
+  // data" is on. Nobody has agreed to that on Welcome yet, so its steps wait here until Continue.
+  const held = []
+  let last = Date.now()
+  function did(what, which = 'none') {
+    const step = { page: st.page, did: what, which: which.replace('-', '_'), at_least_seconds: (Date.now() - last) / 1000 }
+    last = Date.now()
+    if (st.page === 'welcome') { if (held.length < 50) held.push(step) } else if (st.page !== 'repair') send({ op: 'did', steps: [step] })
+  }
 
   function draw() {
     if (!st.page) return
@@ -85,6 +96,7 @@ export function mountSetup(root, win) {
   }
   function go(page) {
     st.page = page
+    did('opened')
     if (page === 'apps') look()
     if (page === 'ai') send({ op: 'ai' })
     draw()
@@ -117,20 +129,20 @@ export function mountSetup(root, win) {
     const b = e.target.closest('button')
     if (!b || b.disabled) return
     const d = b.dataset
-    if (d.continue) { b.disabled = true; st.failed = null; return send({ op: 'continue', share: !!st.share }) }
-    if (d.open) return send({ op: 'open', page: d.open })
-    if (d.page) return go(d.page)
-    if (d.done) return send({ op: 'done' })
+    if (d.continue) { b.disabled = true; st.failed = null; did('continue'); return send({ op: 'continue', share: !!st.share, steps: held }) }
+    if (d.open) { did(d.open); return send({ op: 'open', page: d.open }) }
+    if (d.page) { did(d.page === 'ai' ? 'continue' : 'back'); return go(d.page) }
+    if (d.done) { did('finish'); return send({ op: 'done' }) }
     if (d.switch === 'share') st.share = !st.share
-    else if (d.switch === 'overlay') { st.overlay = { ...st.overlay, on: !st.overlay.on }; send({ op: 'overlay', on: st.overlay.on }) }
+    else if (d.switch === 'overlay') { st.overlay = { ...st.overlay, on: !st.overlay.on }; send({ op: 'overlay', on: st.overlay.on }); did(st.overlay.on ? 'overlay_on' : 'overlay_off') }
     else if (d.switch) {
       const id = d.switch.slice('overlay:'.length), on = st.overlay.apps?.[id] === false
       st.overlay = { ...st.overlay, apps: { ...st.overlay.apps, [id]: on } }
-      send({ op: 'overlay', app: id, on })
-    } else if (d.source) { st.sources[d.source] = { busy: 'link' }; send({ op: 'source', network: d.source, link: true }) }
-    else if (d.look) { st.sources[d.look] = { busy: 'look' }; send({ op: 'source', network: d.look, link: false }) }
-    else if (d.ai) { st.ai[d.ai] = { busy: 'link' }; send({ op: 'ai', app: d.ai }) }
-    else if (d.lookAi) { st.ai[d.lookAi] = { busy: 'look' }; send({ op: 'ai' }) }
+      send({ op: 'overlay', app: id, on }); did(on ? 'overlay_on' : 'overlay_off', id)
+    } else if (d.source) { did('connect', d.source); st.sources[d.source] = { busy: 'link' }; send({ op: 'source', network: d.source, link: true }) }
+    else if (d.look) { did('look_again', d.look); st.sources[d.look] = { busy: 'look' }; send({ op: 'source', network: d.look, link: false }) }
+    else if (d.ai) { did('connect', d.ai); st.ai[d.ai] = { busy: 'link' }; send({ op: 'ai', app: d.ai }) }
+    else if (d.lookAi) { did('look_again', d.lookAi); st.ai[d.lookAi] = { busy: 'look' }; send({ op: 'ai' }) }
     draw()
   })
   // Back from installing or signing in to something: look again.

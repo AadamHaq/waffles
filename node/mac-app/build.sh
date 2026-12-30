@@ -94,6 +94,8 @@ for arch in arm64 x64 universal; do
   cp "$HERE/brand/Wordmark.png" "$APP/Contents/Resources/Wordmark.png"
   printf '{ "notes": %s }\n' "$NOTES_JSON" > "$APP/Contents/Resources/notes.json"
   cp ../ui/dist/sidebar.html "$APP/Contents/Resources/ui/sidebar.html"
+  # All that it can report (Reports.swift): without it, it reports nothing.
+  cp ../shared/reports.json "$APP/Contents/Resources/reports.json"
   # Inside out: the node first, then the bundle that seals it.
   if [ -n "$REAL_ID" ]; then
     codesign --force "$@" --identifier "$BUNDLE_ID.waffles" --entitlements mcpb/entitlements.plist "$APP/Contents/MacOS/waffles"

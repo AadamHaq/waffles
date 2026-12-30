@@ -1,41 +1,21 @@
 import SwiftUI
 
-enum Usage {
-  enum Event: String {
-    case setup = "mac_setup_completed"
-    case launch = "mac_app_started"
-    case overlay = "mac_overlay_toggled"
-  }
-  static let key = "shareUsage"
-  static let session = UUID().uuidString
-  static var available: Bool { AppConfig.isDefaultHome && AppConfig.server == AppConfig.defaultServer && AppConfig.env["WAFFLES_NO_SETUP"] != "1" }
-
-  static func capture(_ event: Event) {
-    guard available, UserDefaults.standard.bool(forKey: key) else { return }
-    // Public ingestion token. Never include node state, identity or chat data.
-    let body: [String: Any] = [
-      "api_key": "phc_WYptPe3ouS3hMDDMFp28qGbI9UcbyZOM6aO8IYMvVBn", "event": event.rawValue,
-      "distinct_id": session, "properties": ["$process_person_profile": false,
-        "$geoip_disable": true, "version": AppConfig.version, "macos_major": Permissions.major] as [String: Any]
-    ]
-    var request = URLRequest(url: URL(string: "https://eu.i.posthog.com/i/v0/e/")!)
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-    request.httpShouldHandleCookies = false
-    URLSession.shared.dataTask(with: request).resume()
-  }
-}
-
 struct Welcome: View {
   let first: Bool
   let finish: (Bool) -> Void
-  @State private var sharing = UserDefaults.standard.object(forKey: Usage.key) as? Bool ?? true
+  @State private var sharing = UserDefaults.standard.object(forKey: Reports.key) as? Bool ?? true
   @State private var disk = Permissions.hasFullDiskAccess() == true
   @State private var trusted = AXRead.trusted
   @State private var probing = false
   @State private var access: Permissions.Access?
   @State private var openedFiles = false
+  // For the reports, once Continue was pressed with the switch on: what was off as this window opened, and how often
+  // the buttons for it were pressed.
+  @State private var opened = Date()
+  @State private var missed: Set<String> = Set((Permissions.route == .none || Permissions.hasFullDiskAccess() == true ? [] : ["disk_access"]) + (AXRead.trusted ? [] : ["accessibility"]))
+  @State private var presses: [String: Int] = [:]
+  // Each step here, in order, and when (setup_did in the list).
+  @State private var steps: [(String, Date)] = []
 
   var body: some View {
     VStack(spacing: 20) {
@@ -62,14 +42,16 @@ struct Welcome: View {
         if trusted { enabled }
         else {
           Button("Open Accessibility") {
+            presses["accessibility", default: 0] += 1
+            steps.append(("accessibility", Date()))
             AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
             NSWorkspace.shared.open(OverlayPermissionController.paneURL)
           }
         }
       }
-      if Usage.available {
+      if Reports.available {
         Divider()
-        row("Share usage data", "Help us improve the product by sharing usage metadata.") {
+        row("Share usage data", "Which parts of Waffles you use and where it gets stuck, under a random ID. Never your messages or contacts.") {
           Toggle("Share usage data", isOn: $sharing).labelsHidden().toggleStyle(.switch)
         }
       }
@@ -81,6 +63,17 @@ struct Welcome: View {
         Spacer()
         Button(first ? "Continue" : "Save") {
           finish(sharing)
+          if first {
+            var last = opened
+            for (i, step) in ([("opened", opened)] + steps + [("continue", Date())]).prefix(50).enumerated() {
+              Reports.send("setup_did", ["page": "welcome", "did": step.0, "which": "none", "at_least_nth": i + 1, "at_least_seconds": step.1.timeIntervalSince(last)])
+              last = step.1
+            }
+          }
+          for what in missed.sorted() where first || presses[what] != nil {
+            Reports.send("stuck", ["on": what, "end": (what == "accessibility" ? trusted : disk) ? "done" : "gave_up",
+              "at_least_seconds": Date().timeIntervalSince(opened), "at_least_presses": presses[what] ?? 0])
+          }
         }.controlSize(.large).keyboardShortcut(.defaultAction)
       }
     }.padding(32).frame(width: 570).background(Color.white)
@@ -100,6 +93,8 @@ struct Welcome: View {
   // macOS 27 lists Waffles under Files & Folders only after it has tried to
   // read, so try first and open the list when that has been answered.
   private func openDiskAccess() {
+    presses["disk_access", default: 0] += 1
+    steps.append(("disk_access", Date()))
     guard Permissions.route == .filesAndFolders else { NSWorkspace.shared.open(Permissions.paneURL); return }
     tryReading {
       // WhatsApp is installed but its chats look missing: macOS may be hiding them, so open the list anyway.

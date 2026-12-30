@@ -1,6 +1,6 @@
 // The desktop app's update button and settings (src/desktop.js): only in its own window.
 import { expect, test } from 'bun:test'
-import { connectDesktop, settingsHTML, updateBarHTML } from '../src/desktop.js'
+import { connectDesktop, settingsHTML, updateBarHTML, usageNews } from '../src/desktop.js'
 
 const state = (update, more = {}) => ({
   version: '0.2.0', build: 202612221938, update,
@@ -57,4 +57,42 @@ test('in the Windows app: the same, through WebView2, and a row for what it canâ
   const html = settingsHTML(state({ phase: 'idle' }, { switches: [{ id: 'overlay:slack', label: 'Slack', sub: true, soon: 'Not on Windows yet' }] }))
   expect(html).toContain('Not on Windows yet')
   expect(html).not.toContain('role="switch"')
+})
+
+const newsPage = () => {
+  const sent = []; let drawn = 0
+  const news = usageNews({ set: (id, on) => sent.push([id, on]), do: (id) => sent.push(id) }, () => { drawn++ })
+  return { news, sent, look: (n, there = true) => { for (let i = 0; i < n; i++) news.tick(there) } }
+}
+test('usage data tells more than it did: one line, once, and it counts as seen only when somebody could read it', () => {
+  const { news, sent, look } = newsPage()
+  news.state(null); news.state({ usageNew: false }); look(60)
+  expect([news.html(), sent]).toEqual(['', []])
+  news.state({ usageNew: true })
+  expect(news.html()).toContain('now also covers how you use Waffles')
+  look(600, false); look(4)
+  expect(sent).toEqual([])
+  look(60)
+  expect(sent).toEqual(['usageSeen'])
+  news.state({ usageNew: false }) // the app has it; the line stays until they are done with it
+  expect(news.html()).toContain('Turn off')
+  news.press('ok')
+  expect([news.html(), sent]).toEqual(['', ['usageSeen']])
+  news.state({ usageNew: true })
+  expect(news.html()).toBe('')
+})
+
+test('the line about usage data: OK before it was read for long is seen too; Turn off is off, and never "seen"', () => {
+  const a = newsPage()
+  a.news.state({ usageNew: true }); a.news.press('ok')
+  expect(a.sent).toEqual(['usageSeen'])
+  const b = newsPage()
+  b.news.state({ usageNew: true }); b.look(2); b.news.press('off'); b.look(60)
+  expect(b.sent).toEqual([['usage', false]])
+  expect(b.news.html()).toContain('Usage data is off')
+  const c = newsPage()
+  c.news.state({ usageNew: true }); c.news.state({ switches: [{ id: 'usage', on: false }] })
+  expect(c.news.html()).toBe('')
+  b.news.press('ok')
+  expect([b.news.html(), b.sent]).toEqual(['', [['usage', false]]])
 })

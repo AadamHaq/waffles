@@ -9,7 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio'
 import * as z from 'zod/v4'
 import { apiInfo, wafflesHome } from '../paths'
 
-const TOOLS: Record<string, { description: string; shape: Record<string, z.ZodType> }> = {
+export const TOOLS: Record<string, { description: string; shape: Record<string, z.ZodType> }> = {
   answer: {
     description: "Answer their agent's question, once, on the agent stream (no person sees it). Only what you were given for this person.",
     shape: { text: z.string().min(1).max(4000).describe('The answer, for their agent') },

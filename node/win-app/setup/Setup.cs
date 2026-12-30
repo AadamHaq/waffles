@@ -126,7 +126,16 @@ namespace WafflesSetup {
       }
     }
 
-    public static void Uninstall() {
+    // The app asks why and tells it, if the person shares usage data (Leaving.cs). It closes by itself after a minute.
+    static void Leaving(bool quiet) {
+      if (!P.IsDefault || !File.Exists(P.App)) return;
+      try {
+        using (var p = Process.Start(new ProcessStartInfo(P.App, "--uninstalling" + (quiet ? " --quiet" : "")) { UseShellExecute = false, WorkingDirectory = P.Bin }))
+          if (!p.WaitForExit(75000)) p.Kill();
+      } catch (Exception x) { P.Say("leaving: " + x.Message); }
+    }
+    public static void Uninstall(bool quiet) {
+      Leaving(quiet);
       if (File.Exists(P.Exe)) Run(P.Exe, "service uninstall");
       foreach (var n in new[] { "waffles.exe", "wafflesd.exe", "WafflesApp.exe", "WafflesApp.exe.config", "uninstall.ps1", "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "Microsoft.Web.WebView2.Wpf.dll" }) {
         var p = Path.Combine(P.Bin, n);
@@ -221,7 +230,7 @@ namespace WafflesSetup {
     public static int Run(string[] args) {
       bool quiet = args.Any(a => a.Equals("/quiet", StringComparison.OrdinalIgnoreCase) || a == "--quiet");
       if (args.Any(a => a.Equals("/uninstall", StringComparison.OrdinalIgnoreCase) || a == "--uninstall")) {
-        Steps.Uninstall();
+        Steps.Uninstall(quiet);
         if (!quiet) MessageBox.Show("Waffles is removed. Your keys and messages are still in " + P.Home + ".", "Waffles");
         return 0;
       }

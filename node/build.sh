@@ -36,6 +36,17 @@ done
 # file's SHA-256), which the app checks to update itself and the node.
 case "$ONLY" in all | linux)
   cp linux-app/waffles-app.py dist/waffles-app.py
+  # The app is this one file, so what it has to know goes into it: its version, its build, and all that it can report.
+  python3 - "$(sed -n "s/^export const VERSION = '\(.*\)'.*/\1/p" src/node.ts)" "${WAFFLES_BUILD:-$(date -u +%Y%m%d%H%M)}" <<'PY'
+import json, sys
+app, line = open('dist/waffles-app.py', encoding='utf-8').read(), 'RELEASE = None\n'
+if app.count(line) != 1:
+    sys.exit('linux-app/waffles-app.py has no line "RELEASE = None" to fill in')
+with open('../shared/reports.json') as f:
+    release = {'version': sys.argv[1], 'build': sys.argv[2], 'reports': json.load(f)}
+with open('dist/waffles-app.py', 'w', encoding='utf-8') as f:
+    f.write(app.replace(line, f'RELEASE = {release!r}\n'))
+PY
   sha() { s="$(shasum -a 256 "$1" 2>/dev/null || sha256sum "$1")"; printf '%s' "${s%% *}"; }
   LNOTES=$(grep -v '^#' linux-app/release-notes.txt 2>/dev/null | sed '/^[[:space:]]*$/d' | head -3 | python3 -c 'import sys,json; print(json.dumps([l.strip() for l in sys.stdin]))')
   printf '{"version":"%s","notes":%s,"x64":{"file":"waffles-linux-x64","sha256":"%s"},"arm64":{"file":"waffles-linux-arm64","sha256":"%s"},"app":{"file":"waffles-app.py","sha256":"%s"}}\n' \
@@ -59,6 +70,8 @@ case "$ONLY" in all | windows)
   # The app's first-run screens, inside it (win-app/Waffles.csproj).
   [ -f ../ui/dist/setup.html ] || { echo "ui/dist/setup.html is missing: build the UI first (cd ui && bun build.ts)" >&2; exit 1; }
   cp ../ui/dist/setup.html win-app/setup.html
+  # All that it can report (win-app/Reports.cs).
+  cp ../shared/reports.json win-app/reports.json
   rm -rf dist/win-app dist/waffles-windows-app.zip dist/Waffles-setup.exe
   if command -v dotnet >/dev/null 2>&1; then
     sh win-app/build.sh >/dev/null

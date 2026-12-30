@@ -144,7 +144,8 @@ The node, not the model, holds the line, in three parts:
    runtime, not the model, assembles each turn's inputs. `reply` and `enrich`
    see: the chat with that person (they were in it), the owner's picture cut
    to items that person's tier may receive, and free/busy only for close and
-   team. They never see other chats, private items, or the calendar's titles.
+   team. Where free/busy is shown, the turn is also told it may pass the times
+   on without asking (times only): shown but not told, real models refused. They never see other chats, private items, or the calendar's titles.
    Turns that do see private things (`judge` sees the owner's whole picture;
    `refresh` sees the owner's own recent words) have no outward tool: their
    only sinks are the owner's digest and picture. No session is kept between
@@ -290,6 +291,21 @@ before the MCP tools appear in a new session). Code: `node/src/agent/settings.ts
   change only what the user asked for and to set `confirm` only after they
   said yes in the conversation. The always-on agent's own turns can't reach
   it (a turn token opens `agent_tool` only).
+- In the window: the gear, then **Calendar**, adds a calendar by its link, says
+  whether there is one, removes it, and has the agent's switch. The press is
+  the person's yes, with who hears what beside it. A calendar is read once
+  before it is kept, whoever adds it, and refused in plain words if it isn't
+  one (`agent/calendar-link.ts`). Its link is a secret: settings, status, the
+  log and errors only ever say "a Google Calendar link" and the like.
+- Reading it (`agent/ics.ts`): repeating events are worked out for the days
+  asked about, in their own time zone (usual names, Windows names, or as the
+  file describes it), with occurrences moved, cancelled or taken out. All-day
+  events are busy unless marked free (`TRANSP:TRANSPARENT`); so is an event you
+  haven't accepted yet. An event it can't work out (an hourly rule, an unknown
+  zone) is counted, and the agent is told to call no time certainly free.
+- A calendar that can't be read, or a link that opens something else (a sign-in
+  page), gives nobody any times: the agent says it can't tell, and the owner
+  finds a note above their chats, once a day at most.
 - Settings are stored as what the owner chose (v2), so a better default
   (no quiet hours, `auto`) reaches everyone who never picked; settings saved
   before keep only what differs from the old defaults.
@@ -312,8 +328,7 @@ waffles digest [all|seen]
 
 ## Not yet
 
-- Calendar: one-off events from an .ics file or link only; repeating events
-  are not expanded (the agent is told so). No EventKit (it would prompt).
+- Calendar: an .ics file or link only. No EventKit (it would prompt).
 - The picture (`picture`) has no sidebar view yet; the CLI edits it. The
   person card in the sidebar has the dial and the latest of what went each
   way (`agent_audit`, `agent_share`, app-only tools).

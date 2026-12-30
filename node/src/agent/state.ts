@@ -27,7 +27,7 @@ export type PictureItem = {
 export type DigestItem = {
   id: string
   at: number
-  kind: 'interesting' | 'sorted' | 'note' | 'held'
+  kind: 'interesting' | 'sorted' | 'note' | 'held' | 'calendar' // calendar: it couldn't be read
   from?: string // their user id
   fromName?: string
   chatId?: string
@@ -74,6 +74,7 @@ create table if not exists agent_log (id integer primary key autoincrement, at i
     const next: any = { ...saved(), ...patch, v: 2 }
     for (const k of Object.keys(next)) if (next[k] === undefined) delete next[k]
     store.set('agent:settings', JSON.stringify(next))
+    if ('calendar' in patch) { store.set('agent:calendar-broken', ''); dropDigest((x) => x.kind === 'calendar' && !x.seen) } // that was the one before
     return settings()
   }
   // What the owner chose themselves (for "you changed this" in waffles_settings).

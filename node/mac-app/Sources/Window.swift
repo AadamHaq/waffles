@@ -131,6 +131,10 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
   private var pageReady = false
   private var yearWaiting = false
   private var requestsWaiting = false
+  private var watch: Watch?
+  private var starting = false // the cover says so
+  private var ping: Bool? // the page was asked whether it shows anything: nil, no; false, it hasn't answered yet
+  private var empty = false // it answered that it doesn't
 
   override init() {
     let w = ShellWindow(contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
@@ -186,7 +190,23 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
     w.contentView = root
     cover.button.target = self
     cover.button.action = #selector(resumePressed)
+    if !ShellWindow.offscreen { watch = Watch { [weak self] in self?.trouble() } }
   }
+
+  // For Watch (Reports.swift): what is wrong with what the window shows now. Only the page itself knows whether it shows
+  // more than its empty frame (ui/src/ui.js): its hello (pageReady) comes no sooner than somebody is signed in.
+  private func trouble() -> String? {
+    guard window.isVisible, window.occlusionState.contains(.visible) else { ping = nil; return nil }
+    guard cover.isHidden else { ping = nil; return starting ? "starting" : "" } // paused and the like: it says so
+    if ping == false { return "page" }
+    let was = ping != nil && empty // what it answered is seen the next time
+    ping = false
+    web.evaluateJavaScript("!!document.querySelector('.rows > *, .compact > *, .gate')") { [weak self] shows, _ in
+      if self?.ping == false { self?.ping = true; self?.empty = shows as? Bool != true }
+    }
+    return was ? "blank" : ""
+  }
+  func windowDidChangeOcclusionState(_ notification: Notification) { watch?.open() }
 
   @objc private func resumePressed() { onResume?() }
 
@@ -276,6 +296,7 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
   // Follow the node: load its page when it is up, cover the window when it isn't.
   func update(node: NodeSupervisor) {
     if updating { return } // "Updating Waffles…" stays until the app starts again
+    starting = node.state == .starting
     switch node.state {
     case .running:
       guard let base = node.baseURL else { return }
@@ -318,18 +339,22 @@ final class MainWindowController: NSObject, NSWindowDelegate, WKNavigationDelega
   func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
     let url = action.request.url
     if isOurs(url) || url?.scheme == "about" || url?.scheme == "blob" || url?.scheme == "data" { return decisionHandler(.allow) }
-    if let url, ["http", "https", "mailto"].contains(url.scheme ?? ""), action.navigationType == .linkActivated || action.targetFrame == nil { NSWorkspace.shared.open(url) }
+    if let url, ["http", "https", "mailto"].contains(url.scheme ?? ""), action.navigationType == .linkActivated || action.targetFrame == nil { Self.openOutside(url) }
     decisionHandler(.cancel)
   }
 
   // window.open(…)
   func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-    if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme ?? "") { NSWorkspace.shared.open(url) }
+    if let url = action.request.url, ["http", "https", "mailto"].contains(url.scheme ?? "") { Self.openOutside(url) }
     return nil
+  }
+  private static func openOutside(_ url: URL) {
+    if url.path == "/link", url.query?.hasPrefix("code=") == true { Setup.reached("browser") }
+    NSWorkspace.shared.open(url)
   }
 
   func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed = true }
-  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failed = true }
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { failed = true; Reports.send("page_ended", ["why": "ended"]) }
 
   // confirm() and alert() from the page, as sheets.
   func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {

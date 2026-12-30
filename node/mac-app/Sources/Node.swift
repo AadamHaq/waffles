@@ -100,6 +100,15 @@ final class NodeSupervisor {
   private var backoff: TimeInterval = 2
   private var misses = 0
   private var quitting = false
+  private var ends = 0 // how often the node ended by itself, since the app started
+  private var toldMissing = false
+  private var lastEnd: (code: String, seconds: TimeInterval)? // not told yet
+
+  private func ended(_ code: String, after seconds: TimeInterval) {
+    ends += 1
+    Reports.send("engine_ended", ["code": code, "at_least_seconds": seconds, "times": ends])
+  }
+  private static let signals = [SIGILL: "sigill", SIGTRAP: "sigtrap", SIGABRT: "sigabrt", SIGBUS: "sigbus", SIGKILL: "sigkill", SIGSEGV: "sigsegv", SIGTERM: "sigterm"]
 
   var paused: Bool {
     get { UserDefaults.standard.bool(forKey: "paused.\(AppConfig.homeId)") }
@@ -163,8 +172,14 @@ final class NodeSupervisor {
   }
 
   private func spawn() {
-    guard FileManager.default.isExecutableFile(atPath: AppConfig.nodeBinary) else { return set(.missing, nil) }
+    guard FileManager.default.isExecutableFile(atPath: AppConfig.nodeBinary) else {
+      if !toldMissing { toldMissing = true; ended("missing", after: 0) }
+      return set(.missing, nil)
+    }
+    // Told only now: when the Mac shuts down, both of us end, and that is nothing to tell.
+    if let e = lastEnd { lastEnd = nil; ended(e.code, after: e.seconds) }
     let p = Process()
+    let started = Date()
     p.executableURL = URL(fileURLWithPath: AppConfig.nodeBinary)
     p.arguments = ["daemon"]
     var env = AppConfig.env
@@ -193,6 +208,7 @@ final class NodeSupervisor {
         self.child = nil
         guard !self.quitting, !self.paused else { return }
         AppConfig.log("node exited (\(proc.terminationStatus)); starting it again in \(Int(self.backoff))s")
+        self.lastEnd = (proc.terminationReason == .uncaughtSignal ? Self.signals[proc.terminationStatus] ?? "other" : "\(proc.terminationStatus)", Date().timeIntervalSince(started))
         self.nextSpawn = Date().addingTimeInterval(self.backoff)
         self.backoff = min(self.backoff * 2, 30)
         self.set(.starting, nil)
@@ -205,6 +221,7 @@ final class NodeSupervisor {
       AppConfig.log("started the node (pid \(p.processIdentifier)) for \(AppConfig.home)")
     } catch {
       AppConfig.log("couldn't start the node:", error.localizedDescription)
+      ended("blocked", after: 0)
       nextSpawn = Date().addingTimeInterval(backoff)
       backoff = min(backoff * 2, 30)
     }
@@ -222,6 +239,7 @@ final class NodeSupervisor {
     api.rpc(base, "status") { [weak self] r in
       guard let self, let r else { return }
       self.status = r
+      Reports.fromEngine(r)
       self.user = r["user"] as? [String: Any]
       self.onChange?()
     }

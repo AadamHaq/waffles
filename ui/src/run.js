@@ -1,6 +1,7 @@
 // Starts the panel on a backend: main.js (what people get) passes the real
 // connect(); dev.js passes the demo.
 import { mount, SKELETON, gateHTML } from './ui.js'
+import { teller, watchUse } from './used.js'
 
 export async function run(connect) {
   const params = new URLSearchParams(location.search)
@@ -18,7 +19,13 @@ export async function run(connect) {
   // Signed out, or the node can't be reached: a proper screen that waits and
   // gets out of the way by itself once Waffles answers.
   let gateLink = null
+  let conn, view
+  const tell = teller(window.__WAFFLES__)
+  const use = tell && watchUse(window, root, tell, { chatOf: (id) => conn?.state?.chats?.find((c) => c.id === id), inviting: () => view?.ui.link?.invite })
+  let shown = null // the page there is instead of the chats, told once for as long as it is there
   function onWaiting(err, { openLink } = {}) {
+    const what = err?.code === 'not_signed_in' ? 'sign_in' : 'not_answering'
+    if (shown !== what) use?.shown(shown = what)
     gateLink = openLink || null
     root.dataset.layout = 'gate'
     root.innerHTML = gateHTML(err)
@@ -36,16 +43,16 @@ export async function run(connect) {
     }
   })
 
-  let conn
   try {
     conn = await connect({ onWaiting })
   } catch (e) {
     root.dataset.layout = 'gate'
     root.innerHTML = gateHTML(e, { fatal: true })
+    use?.shown('other')
     throw e
   }
   if (root.dataset.layout === 'gate') { root.dataset.layout = 'panel'; root.innerHTML = SKELETON }
-  const view = mount(root, conn)
+  view = mount(root, conn)
   window.__waffles = { conn, view }
   return { conn, view, params }
 }

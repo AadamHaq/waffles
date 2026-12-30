@@ -15,14 +15,15 @@
 # Updates: the node binary and this app update from the server's waffles-linux.json (the
 # SHA-256 of each file), checked a minute after launch and every six hours, like the Mac app. Not again on a
 # day that already brought an update: people get at most one a day by itself.
-import gi, hashlib, json, os, platform, signal, socket, subprocess, sys, threading, time, urllib.request
+import gi, hashlib, json, os, platform, queue, re, signal, socket, subprocess, sys, threading, time, urllib.request, uuid
 
 gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
 from gi.repository import GLib  # noqa: E402
 # Wayland desktops find a window's name and icon by its app ID, which GTK takes from the
 # program name: it has to match waffles.desktop, not this script's file name.
 GLib.set_prgname('waffles')
-from gi.repository import Gtk  # noqa: E402
+from gi.repository import Gdk, Gtk  # noqa: E402
 
 try:
     gi.require_version('WebKit2', '4.1')
@@ -36,17 +37,21 @@ try:
 except (ValueError, ImportError):
     pass
 
-HOME = os.path.abspath(os.environ.get('WAFFLES_HOME') or os.path.join(os.path.expanduser('~'), '.waffles'))
+DEFAULT_HOME = os.path.join(os.path.expanduser('~'), '.waffles')
+HOME = os.path.abspath(os.environ.get('WAFFLES_HOME') or DEFAULT_HOME)
 HOME_ID = hashlib.sha256(HOME.encode()).hexdigest()[:12]
 BIN = os.path.join(HOME, 'bin', 'waffles')
 APP = os.path.join(HOME, 'bin', 'waffles-app')
-UNIT = 'waffles.service' if HOME == os.path.join(os.path.expanduser('~'), '.waffles') else f'waffles-{HOME_ID}.service'
+UNIT = 'waffles.service' if HOME == DEFAULT_HOME else f'waffles-{HOME_ID}.service'
 ICON = os.path.join(os.environ.get('XDG_DATA_HOME') or os.path.expanduser('~/.local/share'), 'icons', 'hicolor', 'scalable', 'apps', 'waffles.svg')
 AUTOSTART = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config'), 'autostart', 'waffles.desktop')
 SETTINGS = os.path.join(HOME, 'app-settings.json')
 NOTE = os.path.join(HOME, 'update-note.json')
+USAGE = os.path.join(HOME, 'share-usage')
 ARCH = {'x86_64': 'x64', 'amd64': 'x64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine().lower(), 'x64')
 
+# What build.sh writes here as it makes a release: its version, its build number, and shared/reports.json.
+RELEASE = None
 
 STARTING = '''<!doctype html><meta charset="utf-8"><body style="margin:0;height:100vh;display:grid;place-items:center;font:16px sans-serif;color:#15151a;background:#fff">
 <div style="text-align:center"><h1 style="font:32px Georgia,serif;margin:0 0 10px">Waffles is starting…</h1><p style="margin:0;color:#555">With a lot of messages this can take a few minutes.</p></div>'''
@@ -106,12 +111,28 @@ def systemctl(*args):
     return subprocess.run(['systemctl', '--user', *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
+# The engine's service, once it has ended by itself and waits to be started again: with which code, after how many
+# seconds, and when (to know one end from the next). None while it runs, or was stopped on purpose.
+def engine_end():
+    want = 'SubState,ExecMainCode,ExecMainStatus,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic'
+    try:
+        out = subprocess.run(['systemctl', '--user', 'show', UNIT, '-p', want], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
+        u = dict(l.split('=', 1) for l in out.splitlines() if '=' in l)
+        if u.get('SubState') not in ('auto-restart', 'failed'):
+            return None
+        start, end, code = int(u['ExecMainStartTimestampMonotonic']), int(u['ExecMainExitTimestampMonotonic']), int(u['ExecMainStatus'])
+        if u['ExecMainCode'] != '1':  # not its own exit: a signal
+            code = signal.Signals(code).name.lower()
+        return 'missing' if code == 203 else str(code), max(0, end - start) / 1e6, end  # 203: systemd couldn't run it
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return None
+
+
 def server():
     if os.environ.get('WAFFLES_UPDATE_SERVER'):
         return os.environ['WAFFLES_UPDATE_SERVER'].rstrip('/')
     try:
         with open(os.path.join(HOME, 'server-reach.json')) as f:
-            import re
             m = re.search(r'https://[^"]+', f.read())
             if m:
                 return m.group(0).rstrip('/')
@@ -137,6 +158,192 @@ def fetch(path, timeout):
         return r.read()
 
 
+# Nobody is asked about usage data on Linux, so none is shared until somebody switches it on in the menu.
+def sharing():
+    try:
+        with open(USAGE) as f:
+            return HOME == DEFAULT_HOME and f.read() == 'on'
+    except OSError:
+        return False
+
+
+class Reports:
+    """What goes wrong on this computer, and how Waffles is used, told to Waffles' maker while "Share usage data"
+    is on, and never otherwise. shared/reports.json is all that can be told. send() is the only way out, and what leaves
+    is that file's own words and numbers: what it is given is only ever compared with them. So no name, path, message or
+    address can get out, whoever calls it, with whatever. A report that can't be sent is dropped, and nothing waits for one."""
+    MOST = 20  # of each event a day, unless the list says otherwise: what fails over and over says so twenty times
+
+    def __init__(self):
+        self.line, self.told, self.day, self.list, self.id = queue.Queue(400), {}, None, None, None
+        self.heard, self.agreed = time.time() * 1000, 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, name, facts=None):
+        try:
+            self.line.put_nowait((name, facts or {}))
+        except queue.Full:
+            pass
+
+    # An update that waits to be put in is found at every look, also after the next start. Each is told once.
+    def found(self, build):
+        path = os.path.join(HOME, 'update-found')
+        try:
+            with open(path) as f:
+                if f.read() == build:
+                    return
+        except (OSError, ValueError):
+            pass
+        if not sharing():
+            return
+        try:
+            with open(path, 'w') as f:
+                f.write(build)
+        except OSError:
+            pass
+        self.send('update_found')
+
+    def _run(self):
+        while True:
+            name, facts = self.line.get()
+            try:
+                self._tell(name, facts)
+            except Exception:
+                pass
+            self.line.task_done()
+
+    def _tell(self, name, facts):
+        if not sharing():
+            return
+        if self.list is None:
+            self.list = RELEASE['reports'] if RELEASE else self._from_source()
+            self.id = self._kept() if self.list['id'] == 'copy' else str(uuid.uuid4())
+        said = self._allowed(name, facts)
+        if self.day != time.strftime('%F', time.gmtime()):
+            self.day, self.told = time.strftime('%F', time.gmtime()), {}
+        if said is None or self.told.get(name, 0) >= self.list['events'][name].get('most', self.MOST):
+            return
+        self.told[name] = self.told.get(name, 0) + 1
+        try:
+            system = platform.freedesktop_os_release()
+        except (OSError, AttributeError):
+            system = {}
+        said.update({
+            '$process_person_profile': False, '$geoip_disable': True,
+            'version': self._digits(r'[0-9]{1,4}([.][0-9]{1,4}){2}', (RELEASE or {}).get('version')),
+            'build': self._digits(r'20[0-9]{10}', (RELEASE or {}).get('build')),
+            'system': 'linux', 'linux': self._word(self.list['linux'], system.get('ID')),
+            'system_version': self._digits(r'[0-9]{1,4}([.][0-9]{1,4}){0,2}', system.get('VERSION_ID')),
+        })
+        self.post(self.list['to'], {'api_key': self.list['key'], 'event': name, 'distinct_id': self.id, 'properties': said})
+
+    def post(self, to, body):  # tests put another here
+        req = urllib.request.Request(to, method='POST', data=json.dumps(body).encode(),
+                                     headers={'content-type': 'application/json', 'User-Agent': 'Waffles-Linux'})
+        urllib.request.urlopen(req, timeout=20).close()
+
+    def _allowed(self, name, facts):
+        """The words and numbers of the list that say this; None if it has none for it."""
+        if name not in self.list['events']:
+            return None
+        said = {}
+        for fact, can in self.list['events'][name]['facts'].items():
+            given = facts.get(fact)
+            if isinstance(can[0], str):
+                said[fact] = self._word(can, given)
+            else:
+                number = given if type(given) in (int, float) else float('nan')
+                said[fact] = max((n for n in can if number >= n), default=None)
+            if said[fact] is None:
+                return None
+        return said
+
+    @staticmethod
+    def _word(can, given):
+        return next((w for w in can if type(given) is str and w == given), 'other' if 'other' in can else None)
+
+    # The app's version and the like aren't on the list: digits and dots, or nothing.
+    @staticmethod
+    def _digits(like, given):
+        return given if type(given) is str and re.fullmatch(like, given) else 'unknown'
+
+    # With "id": "copy" in the list: the same ID for as long as this copy is installed.
+    @staticmethod
+    def _kept():
+        path = os.path.join(HOME, 'usage-id')
+        try:
+            with open(path) as f:
+                return str(uuid.UUID(f.read()))
+        except (OSError, ValueError):
+            pass
+        made = str(uuid.uuid4())
+        try:
+            with open(path, 'w') as f:
+                f.write(made)
+        except OSError:
+            pass
+        return made
+
+    @staticmethod
+    def _from_source():
+        with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'shared', 'reports.json')) as f:
+            return json.load(f)
+
+    # What happened in the engine since we last asked (node/src/ended.ts): how connecting a source went, what was used.
+    def from_engine(self, status):
+        for e in (status or {}).get('ended') or []:
+            if e.get('at', 0) > self.heard:
+                self.heard = e['at']
+                # What the engine began to count before the switch was on stays here.
+                if min(e['at'], e.get('since', e['at'])) >= self.agreed:
+                    self.send(e.get('event'), e)
+
+
+reports = Reports()
+
+
+class Watch:
+    """Is there something to see in the open window, and does it answer? Asked every second from a thread of its own,
+    which goes on when the window hangs. `look`, in the window's thread: '' when all is well, None when nobody can see
+    the window, else what is wrong (window_stuck in the list)."""
+
+    def __init__(self, look):
+        self.look, self.opened, self.wrong, self.began, self.told = look, threading.Event(), {}, 0, False
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        clock, is_open = time.monotonic, False  # this clock doesn't count the time the computer slept
+        while True:
+            self.opened.clear()
+            asked, done, said = clock(), threading.Event(), []
+
+            def ask():
+                try:
+                    said.append(self.look())
+                except Exception:
+                    said.append('blank')
+                done.set()
+                return False
+            GLib.idle_add(ask)
+            while not done.wait(1):
+                if is_open:  # no window yet: only slow to start
+                    self.saw('app', asked, clock())
+            self.saw(said[0], asked, clock())
+            is_open = self.opened.wait(None if said[0] is None else 1) or said[0] is not None
+
+    # Told once: when it is over, or after a minute of it. Under five seconds the list has no number for it.
+    def saw(self, what, asked, now):
+        if what:
+            if not self.wrong:
+                self.began, self.told = asked, False
+            self.wrong[what] = self.wrong.get(what, 0) + 1
+        if self.wrong and not self.told and (not what or now - self.began >= 60):
+            self.told = True
+            reports.send('window_stuck', {'how': max(self.wrong, key=self.wrong.get), 'at_least_seconds': now - self.began})
+        if not what:
+            self.wrong = {}
+
+
 class Updater:
     """The node binary, from /dl/waffles-linux.json: { version, build, notes?, x64: {file, sha256}, arm64: {…} }."""
 
@@ -155,6 +362,7 @@ class Updater:
 
     def _check(self, by_hand):
         self._set('checking')
+        step = 'list'  # where it stops, if it does
         try:
             m = json.loads(fetch('/dl/waffles-linux.json', 20).decode())
             want = (m.get(ARCH) or {})
@@ -171,13 +379,18 @@ class Updater:
                 with open(path, 'rb') as f:
                     if hashlib.sha256(f.read()).hexdigest() == esha:
                         continue
+                if not changed and not self.version_ready:
+                    reports.found(str(m.get('build') or self.version))
                 if not by_hand and not auto_update():
                     self.version_ready = True
                     continue
                 self._set('downloading')
+                step = 'download'
                 data = fetch('/dl/' + urllib.request.quote(ename), 300)
+                step = 'checksum'
                 if hashlib.sha256(data).hexdigest() != esha:
                     raise Exception("the download didn't match its checksum")
+                step = 'replace'
                 tmp = path + '.download'
                 with open(tmp, 'wb') as f:
                     f.write(data)
@@ -194,9 +407,11 @@ class Updater:
         except urllib.error.HTTPError as e:
             self.error = 'no Linux updates are published yet' if e.code == 404 else str(e)
             self._set('failed')
+            reports.send('update_failed', {'why': step})
         except Exception as e:
             self.error = str(e)
             self._set('failed')
+            reports.send('update_failed', {'why': step})
 
 
 class App:
@@ -206,6 +421,12 @@ class App:
         # it has been loading (0: it isn't). `asking`: for a link to it. `retrying`: a next try is planned.
         self.loaded, self.arrived, self.loading, self.asking, self.retrying = None, False, 0, False, False
         self.paused = not systemctl('is-active', '--quiet', UNIT) and os.path.exists(os.path.join(HOME, 'paused'))
+        # For the reports: what the engine last said of being signed in, how far the first setup got, how often the
+        # engine ended and when it last did, whether it is gone, and what the page answered when asked whether it shows
+        # anything.
+        self.signed_in, self.reached, self.ends, self.ended, self.missing, self.ping = None, set(), 0, 0, False, None
+        reports.send('linux_app_started')
+        self.watch = Watch(self.trouble)
         self.updater = Updater(self.rebuild)
         self.menu = Gtk.Menu()
         if Indicator:
@@ -239,6 +460,24 @@ class App:
         GLib.idle_add(self.rebuild)
         GLib.idle_add(self.tell)
         GLib.idle_add(self.keep_page)
+        if h:
+            if self.signed_in is False and h.get('signedIn'):
+                self.setup_step('signed_in')
+            self.signed_in, self.missing = bool(h.get('signedIn')), False
+            reports.from_engine(st)
+        elif not self.paused:
+            end = engine_end()
+            if end and end[2] != self.ended:
+                still = self.missing and end[0] == 'missing'  # systemd only tried again: told once for as long as it lasts
+                self.ended, self.missing = end[2], end[0] == 'missing'
+                if not still:
+                    self.ends += 1
+                    reports.send('engine_ended', {'code': end[0], 'at_least_seconds': end[1], 'times': self.ends})
+
+    def setup_step(self, step):
+        if step not in self.reached:
+            self.reached.add(step)
+            reports.send('setup_step', {'step': step})
 
     def refresh(self):
         threading.Thread(target=self._poll, daemon=True).start()
@@ -322,6 +561,8 @@ class App:
             add(more, f'Signed in as {name}')
         add(more, 'Start at login', self.toggle_login, check=os.path.exists(AUTOSTART))
         add(more, 'Update automatically', self.toggle_auto, check=auto_update())
+        if HOME == DEFAULT_HOME:
+            add(more, 'Share usage data', self.toggle_usage, check=sharing())
         more.append(Gtk.SeparatorMenuItem())
         add(more, f"Waffles {((self.last or {}).get('version') or '')}".strip())
         u = self.updater
@@ -362,9 +603,11 @@ class App:
             self.web.connect('create', self.new_window)
             self.web.connect('load-changed', self.load_changed)
             self.web.connect('load-failed', self.load_failed)
-            self.web.connect('web-process-terminated', lambda *_: self.lost_page())
+            self.web.connect('web-process-terminated', self.page_ended)
             self.window.add(self.web)
             self.window.connect('delete-event', lambda w, e: w.hide() or True)  # closing leaves the tray icon
+            self.window.connect('map', lambda *_: self.watch.opened.set())
+            self.window.connect('window-state-event', lambda *_: self.watch.opened.set())
             self.waiting_page()
         self.window.show_all()
         self.window.present()
@@ -414,6 +657,35 @@ class App:
     def waiting_page(self):
         self.web.load_html(STARTING, None)
 
+    def page_ended(self, web, reason):
+        R = WebKit2.WebProcessTerminationReason
+        reports.send('page_ended', {'why': {R.CRASHED: 'crashed', R.EXCEEDED_MEMORY_LIMIT: 'out_of_memory'}.get(reason, 'ended')})
+        self.lost_page()
+
+    # For Watch: what is wrong with what the window shows now. The page is asked whether it shows more than its empty frame
+    # (ui/src/ui.js); what it answers is seen the next time. `ping`: None, not asked; [], asked; [True or False], answered.
+    def trouble(self):
+        w = self.window and self.window.get_window()
+        if self.paused or self.web is None or not w or not self.window.get_visible() or w.get_state() & Gdk.WindowState.ICONIFIED:
+            self.ping = None
+            return None
+        if not self.arrived:
+            self.ping = None
+            return 'starting'
+        if self.ping == []:
+            return 'page'
+        empty, self.ping = self.ping == [False], []
+
+        def answered(web, result, ping):
+            try:
+                ping.append(web.run_javascript_finish(result).get_js_value().to_boolean())
+            except GLib.Error:
+                ping.append(False)
+            except Exception:  # this WebKit can't say
+                ping.append(True)
+        self.web.run_javascript("!!document.querySelector('.rows > *, .compact > *, .gate')", None, answered, self.ping)
+        return 'blank' if empty else ''
+
     def lost_page(self):
         self.arrived, self.loading = False, 0
         self.waiting_page()  # the next look, within seconds, asks again
@@ -444,6 +716,8 @@ class App:
         return None  # no second Waffles window
 
     def open_outside(self, uri):
+        if '/link?code=' in uri:
+            self.setup_step('browser')
         subprocess.Popen(['xdg-open', uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def in_page(self, js, title):
@@ -536,6 +810,14 @@ class App:
             json.dump(s, f)
         self.rebuild()
 
+    def toggle_usage(self):
+        on = not sharing()
+        if on:
+            reports.agreed = time.time() * 1000
+        with open(USAGE, 'w') as f:
+            f.write('on' if on else 'off')
+        self.rebuild()
+
     def dialog(self, title, text):
         d = Gtk.MessageDialog(transient_for=self.window, message_type=Gtk.MessageType.INFO, buttons=Gtk.ButtonsType.OK, text=title)
         d.format_secondary_text(text)
@@ -614,6 +896,14 @@ def refresh_name():
 
 
 def main():
+    # install.sh --uninstall runs this first.
+    if '--uninstalled' in sys.argv:
+        reports.send('uninstalled', {'why': 'not_asked'})
+        for _ in range(50):  # five seconds at most
+            if not reports.line.unfinished_tasks:
+                break
+            time.sleep(0.1)
+        return
     background = '--background' in sys.argv
     # One copy per home: a second one asks the first to show its window, then leaves.
     sock_path = f'\0waffles-app-{HOME_ID}'
@@ -637,6 +927,8 @@ def main():
     refresh_icon()
     refresh_name()
     app = App(background)
+    if '--after-update' in sys.argv:
+        reports.send('update_installed')
 
     def serve():
         while True:

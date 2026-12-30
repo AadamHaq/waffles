@@ -7,10 +7,12 @@
 //                {op: 'hello'}                 send me the state
 //                {op: 'set', id, on}           a switch
 //                {op: 'do', id}                a button (install, check, pause, resume, connect, permissions)
+//                {op: 'do', id: 'usageSeen'}  the line about usage data was on the screen (usageNews below)
 //                {op: 'picture', id, name, data}  a PNG to copy or save (wrapped.js).
 // The same page elsewhere (Claude's panel, a browser) has no handler: nothing is drawn.
 //
 // state: { version, build, update: { phase, version?, message?, updated? },
+//          usageNew?: "Share usage data" is on from when it told less, and they haven't seen that it tells more,
 //          paused?, switches: [{ id, label, note?, on, sub?, soon? }], buttons: [{ id, label }] }
 //   soon: this computer's app can't do it yet; its row says so and has no switch
 //   phase: idle | checking | current | downloading | ready | failed
@@ -30,6 +32,34 @@ export function updateBarHTML(state) {
   const u = state?.update
   if (u?.phase === 'ready') return `<span class="ub-t"><b>Update ready</b><small>Takes a few seconds</small></span><button class="btn-dark" data-desktop="install">Restart to update</button>`
   return ''
+}
+
+// "Share usage data" tells more than it did when they switched it on. One line says so, once: it stays until it is closed
+// or the window is opened again. The app tells the new things only after `usageSeen`: the line was on the screen for five
+// seconds, with somebody there.
+export const USAGE_PAGE = 'https://waffles.to/privacy#usage'
+export function usageNews(desktop, draw, { seconds = 5 } = {}) {
+  let at = 'none', seen = 0 // none → up → off (they switched it off) → gone
+  const go = (to) => { at = to; draw() }
+  return {
+    state(st) {
+      if (at === 'none' && st?.usageNew) at = 'up'
+      else if (at === 'up' && st?.switches?.some((s) => s.id === 'usage' && !s.on)) at = 'gone' // switched off in the settings
+    },
+    html: () => at === 'up'
+      ? `<p>“Share usage data” now also covers how you use Waffles, never your messages.</p><span><a href="${USAGE_PAGE}" data-url="${USAGE_PAGE}" target="_blank" rel="noopener noreferrer">See what</a><button data-usage-news="off">Turn off</button><button data-usage-news="ok">OK</button></span>`
+      : at === 'off' ? '<p>Usage data is off.</p><span><button data-usage-news="ok">OK</button></span>' : '',
+    press(what) {
+      if (what === 'off') { desktop.set('usage', false); return go('off') }
+      if (at === 'up' && seen !== Infinity) { seen = Infinity; desktop.do('usageSeen') }
+      go('gone')
+    },
+    // Once a second: `there`, whether it can be read now and somebody is at the window.
+    tick(there) {
+      if (at !== 'up' || seen === Infinity) return
+      if (there && ++seen >= seconds) { seen = Infinity; desktop.do('usageSeen') }
+    },
+  }
 }
 
 function updateLine(u = {}) {

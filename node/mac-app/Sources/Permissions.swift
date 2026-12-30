@@ -181,6 +181,7 @@ final class PermissionController: NSObject, NSWindowDelegate {
   private var bodyLabel: NSTextField?
   private var stepsStack: NSStackView?
   private var timer: Timer?
+  private var asked: Asked?
   private var activeObserver: NSObjectProtocol?
   private let onGranted: () -> Void
   private let onReturned: () -> Void
@@ -217,7 +218,7 @@ final class PermissionController: NSObject, NSWindowDelegate {
       else if problem == "wa_db_unreadable" { self.need = .blocked }
       else if reading && Permissions.asksEveryLaunch { self.need = .everyLaunch }
       else { self.need = .none }
-      if fda == true { Permissions.choice = "fda" }
+      if fda == true { Permissions.choice = "fda"; if let a = self.asked ?? Asked.before("disk_access") { a.end(done: true); self.asked = nil } }
       if hadIt == false && fda == true {
         // Just switched on: a fresh node reads without being asked.
         self.close()
@@ -231,6 +232,7 @@ final class PermissionController: NSObject, NSWindowDelegate {
 
   func show() {
     if window == nil { build() }
+    if asked == nil, !ShellWindow.guideOnly { asked = Asked("disk_access") }
     fill()
     NSApp.activate(ignoringOtherApps: true)
     window?.center()
@@ -259,6 +261,8 @@ final class PermissionController: NSObject, NSWindowDelegate {
   }
 
   func windowWillClose(_ notification: Notification) {
+    asked?.end(done: fullDiskAccess == true || need == .none)
+    asked = nil
     timer?.invalidate()
     timer = nil
   }
@@ -400,7 +404,7 @@ final class PermissionController: NSObject, NSWindowDelegate {
     window = w
   }
 
-  @objc private func openSettings() { NSWorkspace.shared.open(Permissions.paneURL) }
+  @objc private func openSettings() { asked?.pressed(); NSWorkspace.shared.open(Permissions.paneURL) }
   @objc private func notNow() { window?.close() }
 
   // For the build's own pictures.

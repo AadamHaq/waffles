@@ -232,7 +232,7 @@ export class SlackBridge implements Bridge {
     let done = 0, total = 0, any = false
     for (const t of this.teamList()) if (t.import) { any = true; done += Math.min(t.import.done, t.import.total); total += t.import.total }
     const importing: BridgeStatus['importing'] = any ? { done, total } : null
-    const last = this.teamList().map((t) => t.imported).filter(Boolean).sort((a, b) => b!.at - a!.at)[0]
+    const last = [...this.teamList(), ...(this.desktopOn ? [this.state.desktop!] : [])].map((t) => t.imported).filter(Boolean).sort((a, b) => b!.at - a!.at)[0]
     const workspaces: any[] = this.teamList().map((t) => {
       const r = this.runners.get(t.id)
       return { team: t.id, name: t.name, source: 'app', url: t.url ?? null, user: t.userName ?? null, realtime: !!this.tokens[t.id]?.app, live: r?.socketUp ?? false, conversations: Object.values(t.convs).filter((c) => c.followed).length, error: r?.error ?? null }

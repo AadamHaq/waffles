@@ -284,10 +284,11 @@ const harnessName = (h: unknown, fallback = 'Claude') => HARNESS_NAMES[String(h 
 function item(src: OverlaySource, a: Json, chat: ChatLike | undefined) {
   const mine = a.agents?.[0]
   const theirs = a.agents?.[1]
-  const peerName = theirs ? `${src.user(theirs.owner)?.name || 'Their'}’s ${HARNESS_NAMES[theirs.harness] || 'agent'}` : null
+  const nameOfAgent = (g: Json) => `${src.user(g.owner)?.name || 'Their'}’s ${HARNESS_NAMES[g.harness] || 'agent'}`
+  const peerName = theirs ? nameOfAgent(theirs) : null
   const m = a.msgId ? src.message(a.msgId) : null
   const who = harnessName(mine?.harness)
-  const steps = (Array.isArray(a.log) ? a.log : []).slice(-3).map((l: Json) => ({ who: l.who === 'them' ? 'them' : 'me', name: l.who === 'them' ? peerName || 'Their agent' : who, text: String(l.text ?? ''), at: Number(l.at) || null }))
+  const steps = (Array.isArray(a.log) ? a.log : []).slice(-3).map((l: Json) => ({ who: l.who === 'them' ? 'them' : 'me', name: l.who === 'them' ? (l.by ? nameOfAgent(l.by) : peerName) || 'Their agent' : who, text: String(l.text ?? ''), at: Number(l.at) || null }))
   const p = a.state === 'ready' && a.proposal ? a.proposal : null
   const words = p ? (p.payload?.kind === 'text' || typeof p.payload?.text === 'string' ? String(p.payload.text ?? '') : [p.payload?.title, p.payload?.subtitle, p.payload?.url].filter((x) => typeof x === 'string').join('\n')) : ''
   return {

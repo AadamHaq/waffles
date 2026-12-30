@@ -24,6 +24,7 @@ import { isAbsolute } from 'node:path'
 import { TIER_RANK, type Tier } from '../policy'
 import type { Json } from '../store'
 import type { Runtime } from './runtime'
+import { calendarName, calendarProblem, isLink } from './calendar-link'
 import type { CliStatus } from './detect'
 import { HARNESS_CHOICES, NETWORK_SOURCES, isItemShare, type ItemShare, type Settings } from './rules'
 import { OVERLAY_APPS, OVERLAY_STYLES, OVERLAY_TINTS, parseOverlay, parseOverlayStyle, parseOverlayTint, readOverlay, writeOverlay, type OverlaySetting } from '../overlay'
@@ -122,9 +123,9 @@ export function readSettings(ctx: SettingsCtx): Json {
       recommended: 'close',
     },
     {
-      key: 'calendar', label: 'Calendar (free/busy)', value: s.calendar ? (/^https?:/i.test(s.calendar) ? 'a calendar link' : s.calendar) : null,
-      explain: 'An .ics file or link. Only free/busy times are used, never titles, and only with close and team contacts\' agents ("free after 3").',
-      ifChanged: 'Adding one lets close and team contacts\' agents hear when you\'re busy: needs confirm: true. "none" removes it.',
+      key: 'calendar', label: 'Calendar (free/busy)', value: calendarName(s.calendar),
+      explain: 'An .ics file or link. Only free/busy times are used, never titles: with close and team contacts\' agents ("free after 3"), and in a group for the day asked about, unless an acquaintance is in it. The link itself is never shown.',
+      ifChanged: 'Adding one lets close and team contacts\' agents, and groups for a day someone asks about, hear when you\'re busy: needs confirm: true. It is read once first, and refused if it isn\'t a calendar. "none" removes it.',
       recommended: null,
     },
   ]
@@ -270,12 +271,14 @@ export async function changeSettings(ctx: SettingsCtx, changes: unknown, confirm
   }
   if ('calendar' in c) {
     const v = c.calendar == null || c.calendar === 'none' || c.calendar === false ? '' : String(c.calendar).trim()
-    if (v && !/^(https?:\/\/|webcal:\/\/|\/|~\/)/i.test(v)) throw new SettingsError('bad_request', 'calendar: an .ics link (https://… or webcal://…), a path to an .ics file, or "none".')
-    const val = v.replace(/^webcal:\/\//i, 'https://')
+    let val = v.replace(/^webcals?:\/\//i, 'https://').replace(/^~(?=\/)/, homedir())
+    // Spelled one way (HTTPS://… is a link too), so what reads it later never takes a link for a file.
+    if (isLink(val)) try { val = new URL(val).href } catch { val = '' }
+    if (v && !isLink(val) && !isAbsolute(val)) throw new SettingsError('bad_request', 'calendar: an .ics link (https://… or webcal://…), a path to an .ics file, or "none".')
     if (val !== (before.calendar || '')) {
       patch.calendar = val || undefined
       did.push(val ? 'calendar: set (free/busy only)' : 'calendar: removed')
-      if (val) needs.push({ key: 'calendar', why: 'Close and team contacts\' agents could hear when you\'re free or busy (never what the events are).' })
+      if (val) needs.push({ key: 'calendar', why: 'Close and team contacts\' agents could hear when you\'re free or busy, and so could a group\'s for a day someone asks about, unless an acquaintance is in it (never what the events are).' })
     }
   }
   if ('documents' in c) {
@@ -346,6 +349,11 @@ export async function changeSettings(ctx: SettingsCtx, changes: unknown, confirm
       needsConfirm: needs,
       message: 'Nothing was changed. These widen what Waffles shares or learns from, or cost money. Tell the user, in a sentence each, what they do; if they say yes, call again with the same changes and confirm: true.',
     }
+  }
+  // Read once before it is kept: a link that can't be read would leave the agent silent, or saying "free".
+  if (patch.calendar) {
+    const problem = await calendarProblem(patch.calendar)
+    if (problem) throw new SettingsError('calendar_unreadable', `${problem} Nothing was changed.`)
   }
   if (!did.length) return { changed: false, message: 'Already set that way.', ...readSettings(ctx) }
   if (Object.keys(patch).length) rt.state.saveSettings(patch)
