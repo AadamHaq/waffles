@@ -187,7 +187,7 @@
       "most": 500,
       "facts": {
         "app": ["claude_desktop", "claude_code", "codex", "chatgpt", "cursor", "windsurf", "opencode", "pi", "gemini", "copilot", "zed", "goose", "hermes", "openclaw", "waffles_agent", "other"],
-        "tool": ["panel", "inbox", "read", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
+        "tool": ["panel", "inbox", "read", "search", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
         "part": ["none", "all", "unread", "since", "search", "person", "latest", "before", "after", "between", "new", "reply", "to_person", "to_agent", "text", "link", "file", "event", "guide", "read", "chats", "change_chats", "change_agent", "change_calendar", "change_overlay", "change_more", "unlink", "connect", "disconnect", "close", "team", "group", "acquaintance", "group_link", "take_back", "yes", "no", "one", "rename", "remove_computer", "new_group", "leave_group", "open", "other"],
         "source": ["none", "any", "waffles", "whatsapp", "slack", "teams", "discord", "email", "imessage", "telegram", "other"],
         "by": ["ai", "panel"],
@@ -203,7 +203,7 @@
       "most": 200,
       "facts": {
         "app": ["claude_desktop", "claude_code", "codex", "chatgpt", "cursor", "windsurf", "opencode", "pi", "gemini", "copilot", "zed", "goose", "hermes", "openclaw", "waffles_agent", "other"],
-        "tool": ["panel", "inbox", "read", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
+        "tool": ["panel", "inbox", "read", "search", "contacts", "send", "agent_send", "propose", "invite", "requests", "account", "send_file", "fetch_file", "free_busy", "settings", "feedback", "sign_in", "approve", "dismiss", "agent_audit", "agent_share", "digest", "set_sees", "react", "bridge", "create_chat", "set_tier", "answer", "share_context", "ask", "note_for_owner", "sorted", "open_file", "find_document", "read_document", "picture_add", "picture_drop", "other"],
         "why": ["failed", "nothing", "same_question"],
         "ended": ["worked", "nothing", "failed"],
         "at_least_calls": [2, 3, 5, 10, 20]

@@ -80,6 +80,7 @@ export function toolPart(tool: string, a: Record<string, any> = {}): { part: str
     case 'inbox': return { part: a.query ? 'search' : a.unread_only ? 'unread' : a.since ? 'since' : 'all', source: a.network ?? 'any' }
     case 'contacts': return { part: a.who ? 'person' : a.query ? 'search' : 'all', source: a.network === 'all' ? 'any' : a.network ?? 'waffles' }
     case 'read': return { part: a.before && a.after ? 'between' : a.before ? 'before' : a.after ? 'after' : 'latest', source: sourceOf(a.chat) }
+    case 'search': return { part: 'search', source: typeof a.network === 'string' && !a.network.includes(',') ? a.network : 'any' }
     case 'send': case 'agent_send': return { part: a.replyTo ? 'reply' : 'new', source: 'waffles' }
     case 'send_file': return { part: a.to === 'person' ? 'to_person' : 'to_agent', source: 'waffles' }
     case 'propose': return { part: a.payload?.kind ?? 'other', source: sourceOf(a.chat) }
@@ -102,10 +103,10 @@ export function toolPart(tool: string, a: Record<string, any> = {}): { part: str
 const BY_ITSELF = new Set(['messages', 'mark_read', 'file_data'])
 // Whether a tool that looks for something found it: only how many there are is looked at. `method`: the engine's own name.
 export function foundNothing(method: string, r: any): boolean {
-  const list = { inbox: r?.chats, read: r?.messages, contacts: r?.items, person: r?.people ?? (r?.found === 0 ? [] : null), find_document: r?.found }[method]
+  const list = { inbox: r?.chats, read: r?.messages, search: r?.results, contacts: r?.items, person: r?.people ?? (r?.found === 0 ? [] : null), find_document: r?.found }[method]
   return Array.isArray(list) && !list.length
 }
-const LOOKS = new Set(['inbox', 'read', 'contacts', 'find_document'])
+const LOOKS = new Set(['inbox', 'read', 'search', 'contacts', 'find_document'])
 export const found = (tool: string, ok: boolean, nothing: boolean) => (!ok || !LOOKS.has(tool) ? 'not_looking' : nothing ? 'nothing' : 'something')
 
 // The same tool again, once the one before had answered, within a minute, because it failed, found nothing, or with the
