@@ -189,7 +189,7 @@ describe('the index in node.db', () => {
     try {
       const s = openStore(h)
       s.db.run("insert into messages (id, chat_id, ts, json) values ('lost', 'wa:a', 1, ?)", [JSON.stringify({ id: 'lost', chatId: 'wa:a', from: 'wa:sam', text: 'written as it crashed', ts: 1 })])
-      s.db.close()
+      s.close() // the store never saw that row, so closing it gives the row no words
       const again = openStore(h)
       expect(again.searchMessages({ chats: ['wa:a'], match: '"crashed"', limit: 5 }).map((r) => r.message.id)).toEqual(['lost'])
       again.close()

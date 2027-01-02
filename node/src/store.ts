@@ -6,7 +6,7 @@
 // what `sync {since}` pages through. `devices` caches who can receive our
 // envelopes; `outbox` holds frames written while the socket was down.
 
-import { Database } from 'bun:sqlite'
+import { Database, type SQLQueryBindings, type Statement } from 'bun:sqlite'
 import { chmodSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { ensureHome } from './paths'
@@ -68,75 +68,86 @@ export function openStore(home: string) {
   }
 
   const parse = (r: { json: string } | null | undefined) => (r ? JSON.parse(r.json) : undefined)
+  // bun:sqlite keeps only 20 of the statements db.query makes, and (in Bun 1.3) db.close() finalizes
+  // only those. Any other statement keeps node.db open after close(), until it is collected: on
+  // Windows, its folder can't be removed meanwhile. So the store makes its own statements, and leaves
+  // those 20 to the rest of Waffles (store.db.query). The ones in `q` are finalized when it closes,
+  // and a search's, whose words change, as soon as they have been used (`once`).
+  const keep = ((sql: string) => db.prepare(sql)) as typeof db.prepare
+  const once = <T, P extends SQLQueryBindings[], R>(sql: string, use: (st: Statement<T, P>) => R): R => {
+    const st = db.prepare(sql) as Statement<T, P>
+    try { return use(st) } finally { st.finalize() }
+  }
   const q = {
-    kvGet: db.query<{ value: string }, [string]>('select value from kv where key = ?'),
-    kvSet: db.query('insert into kv (key, value) values (?, ?) on conflict(key) do update set value = excluded.value'),
-    kvDel: db.query('delete from kv where key = ?'),
-    kvFrom: db.query<{ key: string; value: string }, [string, string]>('select key, value from kv where key >= ? and key < ? order by key'),
+    kvGet: keep<{ value: string }, [string]>('select value from kv where key = ?'),
+    kvSet: keep('insert into kv (key, value) values (?, ?) on conflict(key) do update set value = excluded.value'),
+    kvDel: keep('delete from kv where key = ?'),
+    kvFrom: keep<{ key: string; value: string }, [string, string]>('select key, value from kv where key >= ? and key < ? order by key'),
     // Messages holding exactly these words, since a time (instr: % and _ mean themselves), the newest chats only: chat by chat, along the index.
-    saying: db.query<{ json: string }, [number, string]>('select m.json from chats c cross join messages m on m.chat_id = c.id where c.last_ts >= ?1 and m.ts >= ?1 and instr(m.json, ?2) > 0 order by m.ts limit 200'),
-    people: db.query<{ json: string }, []>("select json from users where instr(id, ':') = 0"),
-    userWith: db.query<{ json: string }, [string, string]>('select json from users where id like ? and instr(json, ?) > 0'),
-    user: db.query<{ json: string }, [string]>('select json from users where id = ?'),
-    users: db.query<{ json: string }, []>('select json from users'),
-    putUser: db.query('insert into users (id, json) values (?, ?) on conflict(id) do update set json = excluded.json'),
-    chat: db.query<{ json: string }, [string]>('select json from chats where id = ?'),
-    chats: db.query<{ json: string }, []>('select json from chats order by last_ts desc'),
-    chatRows: db.query<{ json: string; last_ts: number }, []>('select json, last_ts from chats order by last_ts desc, id asc'),
-    hasMsg: db.query<{ x: number }, [string]>('select 1 as x from messages where id = ?'),
-    msgChat: db.query<{ chat_id: string }, [string]>('select chat_id from messages where id = ?'),
+    saying: keep<{ json: string }, [number, string]>('select m.json from chats c cross join messages m on m.chat_id = c.id where c.last_ts >= ?1 and m.ts >= ?1 and instr(m.json, ?2) > 0 order by m.ts limit 200'),
+    people: keep<{ json: string }, []>("select json from users where instr(id, ':') = 0"),
+    userWith: keep<{ json: string }, [string, string]>('select json from users where id like ? and instr(json, ?) > 0'),
+    user: keep<{ json: string }, [string]>('select json from users where id = ?'),
+    users: keep<{ json: string }, []>('select json from users'),
+    putUser: keep('insert into users (id, json) values (?, ?) on conflict(id) do update set json = excluded.json'),
+    chat: keep<{ json: string }, [string]>('select json from chats where id = ?'),
+    chats: keep<{ json: string }, []>('select json from chats order by last_ts desc'),
+    chatRows: keep<{ json: string; last_ts: number }, []>('select json, last_ts from chats order by last_ts desc, id asc'),
+    hasMsg: keep<{ x: number }, [string]>('select 1 as x from messages where id = ?'),
+    msgChat: keep<{ chat_id: string }, [string]>('select chat_id from messages where id = ?'),
     // A place in a chat is (ts, rowid): many messages can share one second, and a page may end among them.
-    before: db.query<{ json: string }, [string, number, number, number]>('select json from (select json, ts, rowid as r from messages where chat_id = ? and (ts, rowid) < (?, ?) order by ts desc, rowid desc limit ?) order by ts asc, r asc'),
-    after: db.query<{ json: string }, [string, number, number, number]>('select json from messages where chat_id = ? and (ts, rowid) > (?, ?) order by ts asc, rowid asc limit ?'),
-    place: db.query<{ ts: number; row: number }, [string]>('select ts, rowid as row from messages where id = ?'),
-    span: db.query<{ n: number; first: number | null; last: number | null }, [string, number]>('select count(*) as n, min(ts) as first, max(ts) as last from messages where chat_id = ? and ts >= ?'),
-    countIn: db.query<{ n: number }, [string]>('select count(*) as n from messages where chat_id = ?'),
-    countChats: db.query<{ n: number }, [string]>('select count(*) as n from chats where id like ?'),
-    countMsgs: db.query<{ n: number }, [string]>('select count(*) as n from messages where chat_id like ?'),
-    forgetMsgs: db.query('delete from messages where chat_id like ?'),
-    forgetChats: db.query('delete from chats where id like ?'),
-    forgetUsers: db.query('delete from users where id like ?'),
-    forgetAssists: db.query('delete from assists where chat_id like ?'),
-    forgetEvents: db.query('delete from events where json like ?'),
-    forgetChatMsgs: db.query('delete from messages where chat_id = ?'),
-    forgetChat: db.query('delete from chats where id = ?'),
-    forgetChatAssists: db.query('delete from assists where chat_id = ?'),
-    forgetUser: db.query('delete from users where id = ?'),
-    forgetChatEvents: db.query("delete from events where json like ? escape '!'"),
-    forgetAsks: db.query(`delete from events where json like '{"type":"requests"%' and json like ? escape '!'`), // (./requests.ts)
-    forgetGone: db.query(`delete from events where json like '{"type":"user"%' and json_extract(json, '$.user.id') not in (select id from users)`),
-    putChat: db.query('insert into chats (id, json, last_ts) values (?, ?, ?) on conflict(id) do update set json = excluded.json, last_ts = max(chats.last_ts, excluded.last_ts)'),
-    msg: db.query<{ json: string }, [string]>('select json from messages where id = ?'),
-    copies: db.query<{ json: string }, [string, string, string]>('select json from messages where id = ?1 or (id > ?2 and id < ?3)'),
-    putMsg: db.query('insert into messages (id, chat_id, ts, json) values (?, ?, ?, ?) on conflict(id) do update set json = excluded.json'),
-    msgRow: db.query<{ row: number }, [string]>('select rowid as row from messages where id = ?'),
-    words: db.query('insert into message_words (rowid, text) values (?, ?)'),
-    rowThere: db.query<{ x: number }, [number]>('select 1 as x from messages where rowid = ?'),
-    unwords: db.query('delete from message_words where rowid = ?'),
+    before: keep<{ json: string }, [string, number, number, number]>('select json from (select json, ts, rowid as r from messages where chat_id = ? and (ts, rowid) < (?, ?) order by ts desc, rowid desc limit ?) order by ts asc, r asc'),
+    after: keep<{ json: string }, [string, number, number, number]>('select json from messages where chat_id = ? and (ts, rowid) > (?, ?) order by ts asc, rowid asc limit ?'),
+    place: keep<{ ts: number; row: number }, [string]>('select ts, rowid as row from messages where id = ?'),
+    span: keep<{ n: number; first: number | null; last: number | null }, [string, number]>('select count(*) as n, min(ts) as first, max(ts) as last from messages where chat_id = ? and ts >= ?'),
+    countIn: keep<{ n: number }, [string]>('select count(*) as n from messages where chat_id = ?'),
+    countChats: keep<{ n: number }, [string]>('select count(*) as n from chats where id like ?'),
+    countMsgs: keep<{ n: number }, [string]>('select count(*) as n from messages where chat_id like ?'),
+    forgetMsgs: keep('delete from messages where chat_id like ?'),
+    forgetChats: keep('delete from chats where id like ?'),
+    forgetUsers: keep('delete from users where id like ?'),
+    forgetAssists: keep('delete from assists where chat_id like ?'),
+    forgetEvents: keep('delete from events where json like ?'),
+    forgetChatMsgs: keep('delete from messages where chat_id = ?'),
+    forgetChat: keep('delete from chats where id = ?'),
+    forgetChatAssists: keep('delete from assists where chat_id = ?'),
+    forgetUser: keep('delete from users where id = ?'),
+    forgetChatEvents: keep("delete from events where json like ? escape '!'"),
+    forgetAsks: keep(`delete from events where json like '{"type":"requests"%' and json like ? escape '!'`), // (./requests.ts)
+    forgetGone: keep(`delete from events where json like '{"type":"user"%' and json_extract(json, '$.user.id') not in (select id from users)`),
+    putChat: keep('insert into chats (id, json, last_ts) values (?, ?, ?) on conflict(id) do update set json = excluded.json, last_ts = max(chats.last_ts, excluded.last_ts)'),
+    msg: keep<{ json: string }, [string]>('select json from messages where id = ?'),
+    copies: keep<{ json: string }, [string, string, string]>('select json from messages where id = ?1 or (id > ?2 and id < ?3)'),
+    putMsg: keep('insert into messages (id, chat_id, ts, json) values (?, ?, ?, ?) on conflict(id) do update set json = excluded.json'),
+    msgRow: keep<{ row: number }, [string]>('select rowid as row from messages where id = ?'),
+    words: keep('insert into message_words (rowid, text) values (?, ?)'),
+    rowThere: keep<{ x: number }, [number]>('select 1 as x from messages where rowid = ?'),
+    unwords: keep('delete from message_words where rowid = ?'),
     // How many messages some chats hold, counting no further than the limit (the chat index).
-    chatsHold: db.query<{ n: number }, [string, number]>('select count(*) as n from (select 1 from messages where chat_id in (select value from json_each(?)) limit ?)'),
-    recent: db.query<{ json: string }, [string, number]>('select json from (select json, ts, rowid as r from messages where chat_id = ? order by ts desc, rowid desc limit ?) order by ts asc, r asc'),
-    assist: db.query<{ json: string }, [string]>('select json from assists where id = ?'),
-    assists: db.query<{ json: string }, []>('select json from assists'),
-    assistsFor: db.query<{ json: string }, [string]>('select json from assists where msg_id = ?'),
-    putAssist: db.query('insert into assists (id, chat_id, msg_id, json) values (?, ?, ?, ?) on conflict(id) do update set json = excluded.json'),
-    addEvent: db.query('insert into events (json) values (?)'),
-    events: db.query<{ seq: number; json: string }, [number]>('select seq, json from events where seq > ? order by seq'),
-    lastSeq: db.query<{ s: number | null }, []>('select max(seq) as s from events'),
-    firstSeq: db.query<{ s: number | null }, []>('select min(seq) as s from events'),
-    trim: db.query('delete from events where seq <= ?'),
-    devicesOf: db.query<{ device_id: string; user_id: string; box_pub: string; sign_pub: string; name: string; fetched_at: number }, [string]>('select * from devices where user_id = ?'),
-    device: db.query<{ device_id: string; user_id: string; box_pub: string; sign_pub: string; name: string }, [string]>('select * from devices where device_id = ?'),
-    dropDevices: db.query('delete from devices where user_id = ?'),
-    putDevice: db.query('insert into devices (device_id, user_id, box_pub, sign_pub, name, fetched_at) values (?, ?, ?, ?, ?, ?) on conflict(device_id) do update set user_id = excluded.user_id, box_pub = excluded.box_pub, sign_pub = excluded.sign_pub, name = excluded.name, fetched_at = excluded.fetched_at'),
-    pushOut: db.query('insert into outbox (frame) values (?)'),
-    outbox: db.query<{ id: number; frame: string }, []>('select id, frame from outbox order by id'),
-    dropOut: db.query('delete from outbox where id = ?'),
-    owe: db.query('insert or ignore into owed (user_id, ev_id, ev, at) values (?, ?, ?, ?)'),
-    owedTo: db.query<{ ev_id: string; ev: string }, [string]>('select ev_id, ev from owed where user_id = ? order by at'),
-    owedUsers: db.query<{ user_id: string }, []>('select distinct user_id from owed'),
-    dropOwed: db.query('delete from owed where user_id = ? and ev_id = ?'),
-    expireOwed: db.query('delete from owed where at < ?'),
+    chatsHold: keep<{ n: number }, [string, number]>('select count(*) as n from (select 1 from messages where chat_id in (select value from json_each(?)) limit ?)'),
+    recent: keep<{ json: string }, [string, number]>('select json from (select json, ts, rowid as r from messages where chat_id = ? order by ts desc, rowid desc limit ?) order by ts asc, r asc'),
+    assist: keep<{ json: string }, [string]>('select json from assists where id = ?'),
+    assists: keep<{ json: string }, []>('select json from assists'),
+    assistsFor: keep<{ json: string }, [string]>('select json from assists where msg_id = ?'),
+    putAssist: keep('insert into assists (id, chat_id, msg_id, json) values (?, ?, ?, ?) on conflict(id) do update set json = excluded.json'),
+    addEvent: keep('insert into events (json) values (?)'),
+    events: keep<{ seq: number; json: string }, [number]>('select seq, json from events where seq > ? order by seq'),
+    lastSeq: keep<{ s: number | null }, []>('select max(seq) as s from events'),
+    firstSeq: keep<{ s: number | null }, []>('select min(seq) as s from events'),
+    trim: keep('delete from events where seq <= ?'),
+    devicesOf: keep<{ device_id: string; user_id: string; box_pub: string; sign_pub: string; name: string; fetched_at: number }, [string]>('select * from devices where user_id = ?'),
+    device: keep<{ device_id: string; user_id: string; box_pub: string; sign_pub: string; name: string }, [string]>('select * from devices where device_id = ?'),
+    dropDevices: keep('delete from devices where user_id = ?'),
+    putDevice: keep('insert into devices (device_id, user_id, box_pub, sign_pub, name, fetched_at) values (?, ?, ?, ?, ?, ?) on conflict(device_id) do update set user_id = excluded.user_id, box_pub = excluded.box_pub, sign_pub = excluded.sign_pub, name = excluded.name, fetched_at = excluded.fetched_at'),
+    pushOut: keep('insert into outbox (frame) values (?)'),
+    outbox: keep<{ id: number; frame: string }, []>('select id, frame from outbox order by id'),
+    dropOut: keep('delete from outbox where id = ?'),
+    owe: keep('insert or ignore into owed (user_id, ev_id, ev, at) values (?, ?, ?, ?)'),
+    owedTo: keep<{ ev_id: string; ev: string }, [string]>('select ev_id, ev from owed where user_id = ? order by at'),
+    owedUsers: keep<{ user_id: string }, []>('select distinct user_id from owed'),
+    dropOwed: keep('delete from owed where user_id = ? and ev_id = ?'),
+    expireOwed: keep('delete from owed where at < ?'),
+    unreadFrom: keep<{ ts: number }, [string, string, number]>("select ts from messages where chat_id = ? and ifnull(json_extract(json, '$.from'), '') != ? and ifnull(json_extract(json, '$.author'), '') != 'agent' and json_extract(json, '$.deleted') is null order by ts desc limit 1 offset ?"),
   }
 
   // The words of a message for the index: what a person wrote, and the name of what they sent.
@@ -179,11 +190,11 @@ export function openStore(home: string) {
   db.transaction(() => {
     if (q.kvGet.get('search_words')?.value !== SEARCH_VERSION) {
       db.run("insert into message_words (message_words) values ('delete-all')")
-      index(db.query<{ row: number; json: string }, []>('select rowid as row, json from messages').iterate())
+      once('select rowid as row, json from messages', (st: Statement<{ row: number; json: string }, []>) => index(st.iterate()))
       q.kvSet.run('search_words', SEARCH_VERSION)
     } else {
-      const top = db.query<{ r: number | null }, []>('select max(rowid) as r from message_words').get()?.r ?? 0
-      index(db.query<{ row: number; json: string }, [number]>('select rowid as row, json from messages where rowid > ?').iterate(top))
+      const top = once('select max(rowid) as r from message_words', (st: Statement<{ r: number | null }, []>) => st.get()?.r ?? 0)
+      once('select rowid as row, json from messages where rowid > ?', (st: Statement<{ row: number; json: string }, [number]>) => index(st.iterate(top)))
     }
   })()
 
@@ -364,19 +375,21 @@ export function openStore(home: string) {
       // Best match first (`best`, with words for the index): bm25, then newest; paged by place.
       if (o.best && o.match) {
         const sql = `select m.json, m.rowid as row from messages m join (select rowid, bm25(message_words) as score from message_words where message_words match ?) w on w.rowid = m.rowid where ${where} order by w.score, m.ts desc limit ? offset ?`
-        return db.query<{ json: string; row: number }, (string | number)[]>(sql).all(o.match, ...args, o.limit, o.best.offset).map((r) => ({ message: JSON.parse(r.json), row: r.row }))
+        return once(sql, (st: Statement<{ json: string; row: number }, (string | number)[]>) => st.all(o.match!, ...args, o.limit, o.best!.offset)).map((r) => ({ message: JSON.parse(r.json), row: r.row }))
       }
       const sql = `select m.json, m.rowid as row from messages m where ${where} order by m.ts ${o.oldest ? 'asc' : 'desc'}, m.rowid ${o.oldest ? 'asc' : 'desc'}`
-      if (!o.fuzzy?.length) return db.query<{ json: string; row: number }, (string | number)[]>(`${sql} limit ?`).all(...args, o.limit).map((r) => ({ message: JSON.parse(r.json), row: r.row }))
+      if (!o.fuzzy?.length) return once(`${sql} limit ?`, (st: Statement<{ json: string; row: number }, (string | number)[]>) => st.all(...args, o.limit)).map((r) => ({ message: JSON.parse(r.json), row: r.row }))
       // Fuzzy: the index finds messages with enough of the same trigrams, and of those (no
       // more than FUZZY_SCAN), this keeps the ones with the words close enough.
       const out: { message: Json; row: number }[] = []
       let seen = 0
-      for (const r of db.query<{ json: string; row: number }, (string | number)[]>(sql).iterate(...args)) {
-        const message = JSON.parse(r.json)
-        if (isNear(wordsOf(message), o.fuzzy) && out.push({ message, row: r.row }) >= o.limit) break
-        if (++seen >= FUZZY_SCAN) break
-      }
+      once(sql, (st: Statement<{ json: string; row: number }, (string | number)[]>) => {
+        for (const r of st.iterate(...args)) {
+          const message = JSON.parse(r.json)
+          if (isNear(wordsOf(message), o.fuzzy!) && out.push({ message, row: r.row }) >= o.limit) break
+          if (++seen >= FUZZY_SCAN) break
+        }
+      })
       return out
     },
     // How many match, in all (up to `cap`), by month and by chat: so a page of the newest
@@ -388,11 +401,11 @@ export function openStore(home: string) {
       // Fuzzy: of the newest FUZZY_SCAN the index finds, the ones close enough (past that, a count of those).
       let rows: Row[], capped: boolean
       if (o.fuzzy?.length) {
-        const found = db.query<{ words: string; month: string; chat: string }, (string | number)[]>(`select concat_ws(char(10), json_extract(m.json, '$.text'), json_extract(m.json, '$.attachment.title')) as words, ${month} as month, m.chat_id as chat from messages m where ${where} order by m.ts desc limit ?`).all(...args, FUZZY_SCAN + 1)
+        const found = once(`select concat_ws(char(10), json_extract(m.json, '$.text'), json_extract(m.json, '$.attachment.title')) as words, ${month} as month, m.chat_id as chat from messages m where ${where} order by m.ts desc limit ?`, (st: Statement<{ words: string; month: string; chat: string }, (string | number)[]>) => st.all(...args, FUZZY_SCAN + 1))
         rows = found.slice(0, FUZZY_SCAN).filter((r) => isNear(searchable(r.words), o.fuzzy!)).slice(0, cap).map((r) => ({ month: r.month, chat: r.chat, n: 1 }))
         capped = found.length > FUZZY_SCAN || rows.length >= cap
       } else {
-        rows = db.query<Row, (string | number)[]>(`select month, chat, count(*) as n from (select ${month} as month, m.chat_id as chat from messages m where ${where} order by m.ts desc limit ?) group by month, chat`).all(...args, cap + 1)
+        rows = once(`select month, chat, count(*) as n from (select ${month} as month, m.chat_id as chat from messages m where ${where} order by m.ts desc limit ?) group by month, chat`, (st: Statement<Row, (string | number)[]>) => st.all(...args, cap + 1))
         capped = rows.reduce((n, r) => n + r.n, 0) > cap
       }
       const sum = (key: 'month' | 'chat') => { const t = new Map<string, number>(); for (const r of rows) t.set(r[key], (t.get(r[key]) || 0) + r.n); return t }
@@ -402,9 +415,9 @@ export function openStore(home: string) {
 
     // When the `n` newest messages in a chat that others wrote (not the agent stream) begin: its unread ones.
     unreadFrom: (chatId: string, n: number, me: string): number | null =>
-      db.query<{ ts: number }, [string, string, number]>("select ts from messages where chat_id = ? and ifnull(json_extract(json, '$.from'), '') != ? and ifnull(json_extract(json, '$.author'), '') != 'agent' and json_extract(json, '$.deleted') is null order by ts desc limit 1 offset ?").get(chatId, me, n - 1)?.ts ?? null,
+      q.unreadFrom.get(chatId, me, n - 1)?.ts ?? null,
 
-    close: () => { putWaiting(); db.close() },
+    close: () => { putWaiting(); for (const st of Object.values(q)) st.finalize(); db.close() },
   }
 }
 

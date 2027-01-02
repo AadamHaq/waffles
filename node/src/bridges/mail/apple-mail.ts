@@ -58,6 +58,15 @@ export function mailboxRole(last: string): Role {
   if (s === 'all mail') return 'all'
   return 'other'
 }
+
+// The rows of a statement with a list of ids in it, whose SQL is new each time: finalized once read.
+// bun:sqlite keeps only 20 statements, and (in Bun 1.3) any other one keeps Mail's file open after
+// close() until it is collected (see store.ts).
+function allOnce(db: Database, sql: string): unknown[] {
+  const st = db.prepare(sql)
+  try { return st.all() } finally { st.finalize() }
+}
+
 export function parseMailboxUrl(id: number, url: string): Mbox {
   const m = /^([a-z]+):\/\/([^/]*)\/?(.*)$/i.exec(url)
   const scheme = (m?.[1] || 'local').toLowerCase()
@@ -95,8 +104,8 @@ export function ownAddresses(db: Database, boxes: Map<number, Mbox>, labels: boo
     }
   }
   if (sent.length) {
-    add(db.query(`SELECT a.address addr, m.mailbox mbox, COUNT(*) n FROM messages m JOIN addresses a ON a.ROWID = m.sender WHERE m.mailbox IN (${sent.join(',')}) GROUP BY 1, 2`).all() as any)
-    if (labels) add(db.query(`SELECT a.address addr, l.mailbox_id mbox, COUNT(*) n FROM labels l JOIN messages m ON m.ROWID = l.message_id JOIN addresses a ON a.ROWID = m.sender WHERE l.mailbox_id IN (${sent.join(',')}) GROUP BY 1, 2`).all() as any)
+    add(allOnce(db, `SELECT a.address addr, m.mailbox mbox, COUNT(*) n FROM messages m JOIN addresses a ON a.ROWID = m.sender WHERE m.mailbox IN (${sent.join(',')}) GROUP BY 1, 2`) as any)
+    if (labels) add(allOnce(db, `SELECT a.address addr, l.mailbox_id mbox, COUNT(*) n FROM labels l JOIN messages m ON m.ROWID = l.message_id JOIN addresses a ON a.ROWID = m.sender WHERE l.mailbox_id IN (${sent.join(',')}) GROUP BY 1, 2`) as any)
   }
   const byAccount = new Map<string, string[]>()
   const all = new Set(extra.map((a) => a.toLowerCase()))
@@ -269,10 +278,10 @@ export class AppleMailReader implements MailReader {
         for (let i = 0; i < threads.length; i += 400) {
           const part = threads.slice(i, i + 400).map(Number).filter(Number.isFinite)
           if (!part.length) continue
-          const rs = db.query(`SELECT m.ROWID id, m.conversation_id conv, m.read read, m.mailbox mbox, a.address sender FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender WHERE IFNULL(m.deleted, 0) = 0 AND m.conversation_id IN (${part.join(',')})`).all() as { id: number; conv: number; read: number; mbox: number; sender: string | null }[]
+          const rs = allOnce(db, `SELECT m.ROWID id, m.conversation_id conv, m.read read, m.mailbox mbox, a.address sender FROM messages m LEFT JOIN addresses a ON a.ROWID = m.sender WHERE IFNULL(m.deleted, 0) = 0 AND m.conversation_id IN (${part.join(',')})`) as { id: number; conv: number; read: number; mbox: number; sender: string | null }[]
           const labelled = new Set<number>()
           if (labels && inboxes.size && rs.length) {
-            for (const x of db.query(`SELECT message_id id FROM labels WHERE mailbox_id IN (${[...inboxes].join(',')}) AND message_id IN (${rs.map((r) => r.id).join(',')})`).all() as { id: number }[]) labelled.add(x.id)
+            for (const x of allOnce(db, `SELECT message_id id FROM labels WHERE mailbox_id IN (${[...inboxes].join(',')}) AND message_id IN (${rs.map((r) => r.id).join(',')})`) as { id: number }[]) labelled.add(x.id)
           }
           for (const r of rs) {
             if (!boxes.has(r.mbox) || skip.has(r.mbox)) continue
@@ -289,7 +298,7 @@ export class AppleMailReader implements MailReader {
         const out = new Map<string, Recipient[]>()
         if (!rs.length) return out
         const type = (t: number): Recipient['type'] => (t === 1 ? 'cc' : t === 2 ? 'bcc' : 'to')
-        for (const x of db.query(`SELECT r.message msg, r.type type, a.address address, a.comment name FROM recipients r JOIN addresses a ON a.ROWID = r.address WHERE r.message IN (${ids(rs)}) ORDER BY r.message, r.type, r.position`).all() as { msg: number; type: number; address: string; name: string }[]) {
+        for (const x of allOnce(db, `SELECT r.message msg, r.type type, a.address address, a.comment name FROM recipients r JOIN addresses a ON a.ROWID = r.address WHERE r.message IN (${ids(rs)}) ORDER BY r.message, r.type, r.position`) as { msg: number; type: number; address: string; name: string }[]) {
           const k = String(x.msg)
           out.set(k, [...(out.get(k) || []), { address: x.address.toLowerCase(), name: x.name || '', type: type(x.type) }])
         }
@@ -299,7 +308,7 @@ export class AppleMailReader implements MailReader {
       attachments(rs) {
         const out = new Map<string, string[]>()
         if (!rs.length || !tables.has('attachments')) return out
-        for (const x of db.query(`SELECT message msg, name FROM attachments WHERE message IN (${ids(rs)})`).all() as { msg: number; name: string | null }[]) {
+        for (const x of allOnce(db, `SELECT message msg, name FROM attachments WHERE message IN (${ids(rs)})`) as { msg: number; name: string | null }[]) {
           if (x.name) out.set(String(x.msg), [...(out.get(String(x.msg)) || []), x.name])
         }
         return out
