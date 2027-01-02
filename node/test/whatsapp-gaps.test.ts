@@ -73,7 +73,7 @@ test('a file WhatsApp replaced while we looked: what was in it is read from the 
   symlinkSync(join(home, 'gone'), join(level, '000020.log'), 'junction')
   log('000021.log', [NEWER])
   await until(() => got.has('wa:NEWER'), 'the newer message, not held up')
-  rmSync(join(level, '000020.log'))
+  rmSync(join(level, '000020.log'), { recursive: true })
   log('000022.log', [MINE, THEIRS]) // older than what has been read, in a new file
   await until(both, 'the two from the replaced file')
 })

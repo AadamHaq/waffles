@@ -1,2 +1,3 @@
-Your AI can search messages across the chats you let it read. Try asking who sent you a link last week.
-Restart your AI app to pick up the new search tool.
+Your agent now leaves out filenames from links outside your shared folder.
+Waffles warns you when WhatsApp on Windows or ZapZap on Linux is closed or unusually quiet.
+Restart your AI app to search messages across the chats you let it read.

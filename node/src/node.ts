@@ -65,7 +65,7 @@ import { applyChatState, clearsHere, unreadTotals } from './unread'
 export type CallFrom = { person: boolean; panel?: boolean }
 
 // The one version number: every build reads it from here. Raise it in each release of the desktop apps.
-export const VERSION = '0.5.0'
+export const VERSION = '0.6.0'
 
 // An RPC failure with a code the UI and MCP can show as-is.
 export class RpcError extends Error {

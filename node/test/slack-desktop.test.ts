@@ -4,7 +4,7 @@
 // test/fake-slack-desktop.ts. Nothing here reads the real Slack app's files.
 
 import { afterEach, describe, expect, test } from 'bun:test'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { BridgeBatch, BridgedMessage } from '../src/bridges'
@@ -205,18 +205,21 @@ describe('the local route', () => {
   test('files it may not read: the fix in plain words', async () => {
     if (process.getuid?.() === 0) return
     const r = rig()
-    // Windows ignores chmod for reading: there, deny reading to this user instead (and take that back after).
     const dir = join(r.dir, BLOB_DIR)
-    const deny = (on: boolean) => process.platform === 'win32'
-      ? Bun.spawnSync(['icacls', dir, ...(on ? ['/deny', `${process.env.USERNAME}:(OI)(CI)(R)`] : ['/remove:d', process.env.USERNAME!])], { stdout: 'ignore', stderr: 'ignore' })
-      : chmodSync(dir, on ? 0o000 : 0o755)
-    deny(true)
+    // Windows chmod only controls writing. Reproduce a cache that can't be
+    // listed by putting a file in place of the blob directory in this fixture.
+    if (process.platform === 'win32') {
+      renameSync(dir, dir + '.original')
+      writeFileSync(dir, 'not a directory')
+    } else chmodSync(dir, 0o000)
     try {
       const e = await r.b.link().catch((x) => x)
       // Unreadable: the error says what to switch on; or, if listing worked, it falls back to the app route.
       if (e instanceof Error) expect((e as any).code).toBe('slack_desktop_unreadable')
       else expect(e.status).toBe('needs_token')
-    } finally { deny(false) }
+    } finally {
+      if (process.platform !== 'win32') chmodSync(dir, 0o755)
+    }
   })
 
   test('both routes for one workspace: the same ids, nothing twice, unread from the token route', async () => {
