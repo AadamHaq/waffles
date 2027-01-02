@@ -34,11 +34,16 @@ const ran = (cmd: string[], env: Record<string, string> = {}) => {
   const r = Bun.spawnSync(cmd, { cwd: work, env: { ...process.env, ...env }, stdout: 'pipe', stderr: 'pipe' })
   if (r.exitCode !== 0) throw new Error(`${cmd.join(' ')}\n${r.stdout}${r.stderr}`)
 }
-type App = { system: string; compiler: string; watch?: true; build?: () => void; run: (id?: string) => string[] }
+// A compiler is there when it answers, not merely when its name is found: Windows has a python3
+// that only offers the Microsoft Store, and a dotnet without an SDK can't build.
+const answers = (cmd: string[]) => {
+  try { const r = Bun.spawnSync(cmd, { stdout: 'pipe', stderr: 'pipe' }); return r.exitCode === 0 && r.stdout.toString().trim() !== '' } catch { return false }
+}
+type App = { system: string; compiler: string[]; watch?: true; build?: () => void; run: (id?: string) => string[] }
 const APPS: Record<string, App> = {
-  Linux: { system: 'linux', compiler: 'python3', watch: true, run: () => ['python3', join(import.meta.dir, 'reports/linux.py'), join(NODE, 'linux-app/waffles-app.py')] },
+  Linux: { system: 'linux', compiler: ['python3', '--version'], watch: true, run: () => ['python3', join(import.meta.dir, 'reports/linux.py'), join(NODE, 'linux-app/waffles-app.py')] },
   Windows: {
-    system: 'windows', compiler: 'dotnet',
+    system: 'windows', compiler: ['dotnet', '--list-sdks'],
     build: () => {
       const files = [join(NODE, 'win-app/Reports.cs'), join(NODE, 'win-app/Onboarding.cs'), join(import.meta.dir, 'reports/windows.cs'), join(work, 'win/look.cs')]
       mkdirSync(join(work, 'win'))
@@ -52,7 +57,7 @@ const APPS: Record<string, App> = {
     run: () => ['dotnet', join(work, 'win/out/reports.dll')],
   },
   Mac: {
-    system: 'mac', compiler: 'swiftc', watch: true,
+    system: 'mac', compiler: ['swiftc', '--version'], watch: true,
     build: () => {
       for (const id of ['start', 'copy']) {
         // The app's own code looks for the list beside itself.
@@ -70,7 +75,7 @@ const reported = async (app: App, asks: Ask[]) => (await start(app, asks)).repor
 async function start(app: App, asks: Ask[], o: { home?: string; id?: string; env?: Record<string, string>; until?: Promise<unknown> } = {}): Promise<{ reports: Report[]; took: number[] }> {
   const home = o.home ?? mkdtempSync(join(work, 'home-'))
   mkdirSync(join(home, '.waffles'), { recursive: true }) // as the app finds it
-  const p = Bun.spawn(app.run(o.id), { env: { ...process.env, HOME: home, CFFIXED_USER_HOME: home /* the Mac's own word for it */, WAFFLES_HOME: join(home, '.waffles'), DOTNET_CLI_HOME: home, ...(o.id ? { REPORTS_ID: o.id } : {}), ...o.env }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  const p = Bun.spawn(app.run(o.id), { env: { ...process.env, HOME: home, CFFIXED_USER_HOME: home /* the Mac's own word for it */, USERPROFILE: home /* and Windows', where Python's ~ is */, WAFFLES_HOME: join(home, '.waffles'), DOTNET_CLI_HOME: home, ...(o.id ? { REPORTS_ID: o.id } : {}), ...o.env }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   p.stdin.write(asks.map((a) => `${JSON.stringify(a)}\n`).join(''))
   await o.until
   p.stdin.end()
@@ -113,7 +118,7 @@ function onTheList(r: Report) {
   for (const [fact, value] of Object.entries(facts)) expect(e!.facts[fact]).toContain(value as string)
 }
 
-for (const [name, app] of Object.entries(APPS)) describe.skipIf(!Bun.which(app.compiler))(`the ${name} app's reports`, () => {
+for (const [name, app] of Object.entries(APPS)) describe.skipIf(!answers(app.compiler))(`the ${name} app's reports`, () => {
   beforeAll(() => app.build?.(), 180_000)
   const all = (send: string, facts: object = {}): Ask => ({ send, facts })
   const plain = events.map((e) => all(e.name, Object.fromEntries(Object.entries(e.facts).map(([f, can]) => [f, can[0]]))))
@@ -274,7 +279,7 @@ for (const [name, app] of Object.entries(APPS)) describe.skipIf(!Bun.which(app.c
 })
 
 // systemd tries an engine whose file is gone again and again (the Windows app does so itself: windows-engine.test.ts).
-test.skipIf(!Bun.which('python3'))('on Linux, an engine that is missing is told once for as long as it lasts, and one that ends each time', async () => {
+test.skipIf(!answers(APPS.Linux.compiler))('on Linux, an engine that is missing is told once for as long as it lasts, and one that ends each time', async () => {
   const told = async (...engine: Ask['engine'] & {}) => (await reported(APPS.Linux, [{ share: true }, { engine }])).map(({ body: { event, properties: p } }) => [event, p.code, p.times])
   expect(await told(['missing', 0, 1], ['missing', 0, 2], ['missing', 0, 2], ['missing', 0, 3], ['missing', 0, 4])).toEqual([['engine_ended', 'missing', 1]])
   // It is back, and then gone again; and what ends for another reason meanwhile is news.
