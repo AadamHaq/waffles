@@ -1,3 +1,2 @@
-Add your calendar in Settings, and agents of Close and Team contacts, and in your groups, can ask when you're free. They never hear what's on.
-New in the Waffles menu under Settings, and off until you switch it on: "Share usage data", for what breaks and which parts you use. Never your messages.
-Since 0.3.0, invites only work for the person you send them to. If Claude or another AI app is open, quit it and open it again to finish updating.
+Your AI can search messages across the chats you let it read. Try asking who sent you a link last week.
+Restart your AI app to pick up the new search tool.
